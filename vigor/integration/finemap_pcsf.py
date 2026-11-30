@@ -11,11 +11,95 @@ import pandas as pd
 from ..finemap.gtf_priors import gene_interval_scores
 
 
+def _snp_gene_links(snps, ann, additional_links, link_cost):
+    """SNP -> {gene: weight} with weight exp(-cost): GTF overlaps at ``link_cost``, extra links at their cost."""
+    out = {s: {} for s in snps}
+    for s in snps:
+        for gene in str(ann.at[s, 'overlapping_genes']).split(';'):
+            gene = gene.strip()
+            if gene and gene.lower() != 'nan':
+                out[s][gene] = max(out[s].get(gene, 0.0), float(np.exp(-link_cost)))
+    if additional_links is not None:
+        for link in additional_links.itertuples(index=False):
+            s = str(link.snp)
+            if s in out:
+                gene = str(link.gene).strip()
+                out[s][gene] = max(out[s].get(gene, 0.0), float(np.exp(-float(link.cost))))
+    return out
+
+
+def _locus_level(f, snps, meta, links, *, locus_prefix, locus_prior, require_selected, floor):
+    """One node per credible set with logBF prize and -log P(gene | locus) gene links."""
+    cs = f.get('selected_credible_sets') if require_selected else f.get('credible_sets', f.get('selected_credible_sets'))
+    cols = ['node', 'effect', 'logbf', 'p_real', 'n_snps', 'coverage', 'lead_snp', 'lead_alpha', 'chrom', 'position']
+    ecols = ['source', 'target', 'cost', 'p_gene_given_locus', 'evidence']
+    if cs is None or not len(cs):
+        return pd.DataFrame(columns=cols), pd.DataFrame(columns=ecols)
+    alpha = f.get('alpha')
+    diag = f.get('component_diagnostics')
+    logbf = (diag.set_index('effect').conditional_logbf.astype(float)
+             if isinstance(diag, pd.DataFrame) and 'conditional_logbf' in diag else pd.Series(dtype=float))
+    prior_logit = float(np.log(locus_prior) - np.log1p(-locus_prior))
+    nodes, edges = [], []
+    for effect, rows in cs.groupby('effect', sort=True):
+        members = [s for s in rows.snp.astype(str) if s in links]
+        if not members:
+            continue
+        key = f'effect{int(effect)}'
+        if isinstance(alpha, pd.DataFrame) and key in alpha.index:
+            a = alpha.loc[key].reindex(members).astype(float).fillna(0.0).to_numpy()
+        elif 'alpha' in rows:
+            a = rows.set_index(rows.snp.astype(str)).alpha.reindex(members).astype(float).fillna(0.0).to_numpy()
+        else:
+            a = np.ones(len(members))
+        coverage = float(a.sum()) if ('alpha' in rows or isinstance(alpha, pd.DataFrame)) else np.nan
+        w = a / a.sum() if a.sum() > 0 else np.full(len(members), 1.0 / len(members))
+        node = f'{locus_prefix}{int(effect)}'
+        lbf = float(logbf.get(int(effect), np.nan))
+        p_real = (float(1.0 / (1.0 + np.exp(-(lbf + prior_logit)))) if np.isfinite(lbf)
+                  else (coverage if np.isfinite(coverage) else 1.0))
+        lead = int(np.argmax(w))
+        rec = {'node': node, 'effect': int(effect), 'logbf': lbf, 'p_real': p_real,
+               'n_snps': len(members), 'coverage': coverage, 'lead_snp': members[lead],
+               'lead_alpha': float(w[lead]), 'chrom': None, 'position': None}
+        lm = meta.loc[members[lead]]
+        if 'chrom' in meta:rec['chrom'] = str(lm.chrom)
+        for pc in ('position', 'pos'):
+            if pc in meta:rec['position'] = int(lm[pc])
+        nodes.append(rec)
+        mass, evid = {}, {}
+        for s, ws in zip(members, w):
+            genes = links[s]
+            tot = sum(genes.values())
+            for gene, gw in genes.items():
+                mass[gene] = mass.get(gene, 0.0) + ws * gw / tot
+                evid.setdefault(gene, set()).add(s)
+        for gene, pg in mass.items():
+            pg = min(max(pg, floor), 1.0)
+            edges.append({'source': node, 'target': gene, 'cost': float(-np.log(pg)),
+                          'p_gene_given_locus': float(pg), 'evidence': ';'.join(sorted(evid[gene]))})
+    return pd.DataFrame(nodes, columns=cols), pd.DataFrame(edges, columns=ecols)
+
+
 def finemap_pcsf_inputs(finemap_result, genotypes, variant_metadata, gene_annotations,
                        *, genotype_dosage_allele="A2", link_cost=0.05,
                        require_selected=True, min_pip=0.0, variant_prefix="variant:",
-                       additional_links=None):
+                       additional_links=None, node_level="locus", locus_prefix="locus:",
+                       locus_prior=0.5, link_probability_floor=1e-6):
     """Build signed-beta variant attributes, PCSF edges and nonnegative prizes.
+
+    ``node_level='locus'`` (default) puts one prize node per credible set:
+    prize = the component's conditional log Bayes factor (use
+    ``prize_collecting_steiner_forest(..., prize_transform='logbf')``; falls
+    back to the set's coverage, or 1, when no diagnostics are present), linked
+    to each candidate gene with cost ``-log P(gene | locus)``. P(gene | locus)
+    sums the set's renormalised alpha over its SNPs, each SNP's mass split over
+    its linked genes in proportion to ``exp(-link cost)`` (GTF overlaps at
+    ``link_cost``, ``additional_links`` at their own cost); mass of SNPs with no
+    gene is not assigned, so P(gene | locus) <= 1. ``locus_nodes.p_real`` =
+    sigmoid(logBF + logit(``locus_prior``)) is the circuit source strength
+    (``circuit_sources``). ``node_level='variant'`` keeps the previous export:
+    every selected SNP is a terminal with its PIP and uniform ``link_cost``.
 
     Parameters
     ----------
@@ -193,11 +277,25 @@ def finemap_pcsf_inputs(finemap_result, genotypes, variant_metadata, gene_annota
     edge_columns=['source','target','cost','evidence_type','snp','gene','pip',
                   'selected_effects','effect_allele']
     edges=pd.DataFrame(ed,columns=edge_columns+[f'beta_per_{allelename}_dosage__{k}' for k in traits]+[f'beta_given_inclusion_per_{allelename}__{k}' for k in traits])
-    pcsf_edges=edges[['source','target','cost']].copy()
-    prize=pd.Series({record['node']:record['pip'] for record in attrs},dtype=float,name='prize')
+    if node_level not in {'locus','variant'}:
+        raise ValueError("node_level must be 'locus' or 'variant'")
+    if not 0<locus_prior<1:raise ValueError('locus_prior must lie in (0,1)')
+    links=_snp_gene_links(list(snps),ann,additional_links,float(link_cost))
+    locus_nodes,locus_edges=_locus_level(f,snps,meta,links,locus_prefix=locus_prefix,
+        locus_prior=float(locus_prior),require_selected=require_selected,floor=float(link_probability_floor))
+    if node_level=='locus':
+        pcsf_edges=locus_edges[['source','target','cost']].copy()
+        pz=locus_nodes.set_index('node')
+        prize=(pz.logbf if pz.logbf.notna().all() and len(pz) else
+               pz.coverage.fillna(1.0)).astype(float).rename('prize')
+    else:
+        pcsf_edges=edges[['source','target','cost']].copy()
+        prize=pd.Series({record['node']:record['pip'] for record in attrs},dtype=float,name='prize')
+    sources=locus_nodes.set_index('node').p_real.astype(float).rename('source') if len(locus_nodes) else pd.Series(dtype=float,name='source')
     # Ranks summarize ALL SNPs. PCSF evidence retains only selected variants.
     gene_ranks=gene_interval_scores(pip,ann)
     return {'variant_nodes':nodes,'variant_gene_edges':edges,
+            'locus_nodes':locus_nodes,'locus_gene_edges':locus_edges,'circuit_sources':sources,
             'pcsf_edges':pcsf_edges,'pcsf_prizes':prize,
             'gene_ranks':gene_ranks,
             'metadata':{'beta_standardized':'posterior mean effect per 1 SD of mean-imputed genotype',
@@ -207,8 +305,14 @@ def finemap_pcsf_inputs(finemap_result, genotypes, variant_metadata, gene_annota
                         'phenotype_units':'same units as supplied phenotype columns',
                         'gene_links':'GTF overlap candidates, not causal targets',
                         'gene_ranks':'uncalibrated aggregation of SNP PIPs, subject to LD/gene-length bias',
-                        'prize_policy':'SNP PIP, gene node prize=0; no double counting',
-                        'edge_cost_policy':f'uniform user-specified {link_cost}; not a biological evidence likelihood',
+                        'node_level':node_level,
+                        'prize_policy':('credible-set conditional log BF on locus nodes (coverage if absent); '
+                                        'gene prize=0' if node_level=='locus' else
+                                        'SNP PIP, gene node prize=0; no double counting'),
+                        'edge_cost_policy':('-log P(gene | locus) from alpha-weighted SNP links '
+                                            f'(GTF weight exp(-{link_cost}))' if node_level=='locus' else
+                                            f'uniform user-specified {link_cost}; not a biological evidence likelihood'),
+                        'locus_prior':float(locus_prior),'n_loci':int(len(locus_nodes)),
                         'requires_selected_sets':bool(require_selected),
                         'min_pip':float(min_pip),'n_retained_variants':int(len(nodes)),
                         'n_variant_gene_edges':int(len(edges)),

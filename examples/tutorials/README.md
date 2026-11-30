@@ -52,9 +52,13 @@ Bayesian fitter (`methods=("bayes",)`):
 - a synthetic GTF adds positional gene priors and per-gene PIP summaries;
 - `pcsf_export=True` writes allele-oriented betas, SNP→gene edges and PIP prizes.
 
-10 solves PCSF on that export with `pcst_fast` (`VIGOR[network]`), falling back to the
-greedy connected tree, which has no optimality guarantee. It links genes through
-placeholder gene–gene edges, which are not evidence.
+10 uses the locus-level export:
+- **Circuit.** `grounded_circuit` propagates each locus's P(real) over a placeholder gene
+  network. It prints the absorbed/lost budget, top genes and modules.
+- **Readout.** `pcsf_from_circuit` builds a forest with locus log-BF prizes, a virtual root
+  (`omega`) and a hub cost. It runs with `pcst_fast` (`VIGOR[network]`), falling back to the
+  greedy connected tree, which has no optimality guarantee.
+- **Placeholder edges.** The gene–gene links are only a data-shape example, not evidence.
 
 The GTF genes are tiled independently of the simulated truth. Gene summaries and the PCSF
 selection are positional prioritisation, not causal-gene posteriors. Real analyses need an

@@ -4,8 +4,18 @@ import numpy as np,pandas as pd
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
 
-def edge_table_to_csr(edges,*,nodes=None,cost_col='cost',directed=False):
+_DUPLICATE_RULES=('min','max','mean','sum','first')
+
+
+def edge_table_to_csr(edges,*,nodes=None,cost_col='cost',directed=False,duplicates='min'):
     """Construct aligned sparse adjacency from a table of weighted node edges.
+
+    Each node pair is stored once. Undirected tables may list a pair in both
+    directions or several times (e.g. one row per evidence type); those rows
+    are combined with ``duplicates`` instead of being summed, so ``a->b`` plus
+    ``b->a`` with cost 1 stays cost 1. Use ``'min'`` for costs/distances and
+    ``'max'`` for weights/confidences. Rows naming nodes outside ``nodes`` are
+    dropped. The returned matrix is symmetric for ``directed=False``.
 
     Parameters
     ----------
@@ -34,15 +44,88 @@ def edge_table_to_csr(edges,*,nodes=None,cost_col='cost',directed=False):
     object
         Computed result from ``(A, nodes, idx)``; see the summary and the called implementation for its labeled/numerical representation.
     """
-    d=edges.copy();
-    if nodes is None:nodes=sorted(set(d.source.astype(str))|set(d.target.astype(str)))
-    nodes=list(map(str,nodes));idx={n:i for i,n in enumerate(nodes)};r=[];c=[];v=[]
-    for x in d.itertuples(index=False):
-        a,b=str(x.source),str(x.target)
-        if a not in idx or b not in idx:continue
-        cost=float(getattr(x,cost_col,1.0));r.append(idx[a]);c.append(idx[b]);v.append(cost)
-        if not directed:r.append(idx[b]);c.append(idx[a]);v.append(cost)
-    A=sparse.coo_matrix((v,(r,c)),shape=(len(nodes),len(nodes))).tocsr();return A,nodes,idx
+    if duplicates not in _DUPLICATE_RULES:
+        raise ValueError(f'duplicates must be one of {_DUPLICATE_RULES}')
+    d=pd.DataFrame(edges)
+    if not {'source','target'}.issubset(d.columns):
+        raise ValueError('edges need source and target columns')
+    src=d['source'].astype(str).to_numpy();tgt=d['target'].astype(str).to_numpy()
+    if nodes is None:nodes=sorted(set(src)|set(tgt))
+    nodes=list(map(str,nodes));lookup=pd.Index(nodes)
+    if not lookup.is_unique:raise ValueError('node identifiers must be unique')
+    idx={n:i for i,n in enumerate(nodes)}
+    a=lookup.get_indexer(src);b=lookup.get_indexer(tgt)
+    w=(pd.to_numeric(d[cost_col],errors='coerce').to_numpy(float) if cost_col in d
+       else np.ones(len(d)))
+    keep=(a>=0)&(b>=0);a,b,w=a[keep],b[keep],w[keep]
+    if not directed:a,b=np.minimum(a,b),np.maximum(a,b)
+    if len(a):
+        g=pd.DataFrame({'a':a,'b':b,'w':w}).groupby(['a','b'],sort=False).w.agg(duplicates)
+        a=g.index.get_level_values(0).to_numpy();b=g.index.get_level_values(1).to_numpy()
+        w=g.to_numpy(float)
+    if not directed:
+        off=a!=b;a,b,w=np.r_[a,b[off]],np.r_[b,a[off]],np.r_[w,w[off]]
+    n=len(nodes)
+    A=sparse.csr_matrix((w,(a,b)),shape=(n,n));return A,nodes,idx
+
+
+def undirected_edges(edges,*,cost_col='cost',duplicates='min',drop_self_loops=True):
+    """One row per unordered node pair (source < target as strings), other columns kept.
+
+    Rows of the same pair are combined: ``cost_col`` with ``duplicates``, every
+    other column from the row holding the kept value (first row on ties).
+    """
+    if duplicates not in {'min','max','first'}:
+        raise ValueError("duplicates must be 'min', 'max' or 'first' for row-preserving dedupe")
+    d=pd.DataFrame(edges).copy()
+    if not {'source','target'}.issubset(d.columns):
+        raise ValueError('edges need source and target columns')
+    s=d['source'].astype(str);t=d['target'].astype(str)
+    d['source']=np.where(s<=t,s,t);d['target']=np.where(s<=t,t,s)
+    if drop_self_loops:d=d[d.source!=d.target]
+    if duplicates!='first' and cost_col in d:
+        d=d.sort_values(cost_col,ascending=(duplicates=='min'),kind='stable')
+    return d.drop_duplicates(['source','target'],keep='first').reset_index(drop=True)
+
+
+def degree_preserving_rewire(edges,*,n_swaps=None,random_state=None,max_tries=None):
+    """Degree-preserving double-edge swaps that carry every edge attribute.
+
+    Edges ``(a,b,attrs1),(c,d,attrs2)`` become ``(a,d,attrs1),(c,b,attrs2)``, so
+    node degrees and the multiset of costs/conductances are unchanged and no
+    attribute is lost (``networkx.double_edge_swap`` drops them, giving NaN costs).
+    Self-loops and duplicate pairs are never created.
+
+    Returns
+    -------
+    (pandas.DataFrame, int)
+        Rewired undirected edge table and the number of successful swaps.
+    """
+    d=undirected_edges(edges,duplicates='first')
+    m=len(d)
+    if m<2:return d,0
+    nodes=pd.Index(pd.unique(np.r_[d.source.to_numpy(),d.target.to_numpy()]))
+    u=nodes.get_indexer(d.source).astype(np.int64);v=nodes.get_indexer(d.target).astype(np.int64)
+    pairs={(min(x,y),max(x,y)) for x,y in zip(u.tolist(),v.tolist())}
+    target=2*m if n_swaps is None else int(n_swaps)
+    tries=20*target if max_tries is None else int(max_tries)
+    rng=np.random.default_rng(random_state);done=0;chunk=65536;draws=flips=None
+    for k in range(tries):
+        if done>=target:break
+        if k%chunk==0:  # bounded memory for large graphs
+            draws=rng.integers(m,size=(chunk,2));flips=rng.random(chunk)<.5
+        i,j=int(draws[k%chunk,0]),int(draws[k%chunk,1])
+        if i==j:continue
+        a,b=int(u[i]),int(v[i]);c,e=int(u[j]),int(v[j])
+        if flips[k%chunk]:c,e=e,c
+        if a==e or c==b:continue
+        k1=(min(a,e),max(a,e));k2=(min(c,b),max(c,b))
+        if k1==k2 or k1 in pairs or k2 in pairs:continue
+        pairs.discard((min(a,b),max(a,b)));pairs.discard((min(c,e),max(c,e)))
+        pairs.add(k1);pairs.add(k2)
+        u[i],v[i]=a,e;u[j],v[j]=c,b;done+=1
+    out=d.copy();out['source']=nodes[u].to_numpy();out['target']=nodes[v].to_numpy()
+    return out,done
 
 def network_proximity(edges,set_a,set_b,*,n_perm=1000,random_state=0,degree_matched=True):
     """Estimate graph distance enrichment between selected node sets under matched null samples.

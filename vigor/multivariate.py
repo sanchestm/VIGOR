@@ -10093,7 +10093,8 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
                     allow_unverified_assembly=False,gtf_feature_weights=None,
                     ld_group_prior_mode='none',bayes_kwargs=None,
                     pcsf_export=False,pcsf_genotype_dosage_allele=None,
-                    pcsf_link_cost=0.05,pcsf_additional_links=None):
+                    pcsf_link_cost=0.05,pcsf_additional_links=None,pcsf_node_level='locus',
+                    pcsf_locus_prior=0.5):
     """Final native fine mapper including LD-group sparse ElasticNet.
 
     Parameters
@@ -10320,7 +10321,8 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
                 from .integration.finemap_pcsf import finemap_pcsf_inputs
                 pcsf_inputs=finemap_pcsf_inputs(z,X,vm,gene_annotations,
                     genotype_dosage_allele=pcsf_genotype_dosage_allele,
-                    link_cost=pcsf_link_cost,additional_links=pcsf_additional_links)
+                    link_cost=pcsf_link_cost,additional_links=pcsf_additional_links,
+                    node_level=pcsf_node_level,locus_prior=pcsf_locus_prior)
     for key,fun,col in [('ridge',multitrait_ridge_finemap,'ridge_l2'),('elasticnet',multitrait_elasticnet_finemap,'elasticnet_l2')]:
         if key in methods:
             try:z=fun(X,Y,G=G,E=E,heritability=heritability,random_state=random_state,shap_mode=shap_mode,compute_shap=compute_linear_shap);fits[key]=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[key]=r[col];ranks[key+'_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan

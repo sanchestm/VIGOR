@@ -233,10 +233,32 @@ fm.metadata['gene_scores'], fm.metadata['pcsf_inputs']['variant_nodes']
   and min |r| ≥ 0.5); it is not a calibrated test unless `null_permutations` is set.
 - **GTF priors.** Optional CDS/exon/gene-body prior weights and per-gene PIP summaries.
   Gene scores are rankings, not causal-gene probabilities, and assemblies must match.
-- **PCSF export.** SNP PIPs become prizes; GTF overlaps, plus any eQTL/regulatory links you
-  pass in `pcsf_additional_links`, become SNP→gene edges. Betas are reported per counted allele.
-- **Greedy PCSF fallback.** It now returns one connected tree. Install `pcst_fast` for the exact
-  solver and for `num_clusters > 1`.
+- **PCSF export.** By default each credible set becomes one locus node.
+  - Its prize is the component log BF and its circuit source is P(real).
+  - Each candidate gene is linked with cost −log P(gene | locus), from α-weighted SNP links
+    (GTF overlaps plus any `pcsf_additional_links`).
+  - `pcsf_node_level='variant'` keeps one terminal per SNP. Betas are reported per counted allele.
+- **PCSF.**
+  - Prizes stay zero when they are zero. The default `'cap'` only winsorises positive prizes;
+    `'logbf'`/`'logodds'` give β·max(0, x − τ) in log-odds units.
+  - A virtual root (`omega`) yields a forest whose tree count is set by the data.
+  - `degree_penalty` adds γ·½(log d_u + log d_v) to edge costs.
+  - `edge_costs_from_evidence` combines typed evidence by noisy-OR, with cost = −log confidence.
+  - Duplicate or reversed edges are no longer summed.
+  - The rewire null keeps edge costs, and `pcsf_stability` perturbs prizes and edges without
+    creating terminals.
+- **Grounded circuit** (`vigor.grounded_circuit`).
+  - Locus signal spreads over the gene network as an absorbing random walk.
+  - Genes absorb credit per visit (`q0`). Background and hub leaks dissipate signal without
+    credit, and known genes can be collection sinks.
+  - Outputs: per-locus budget, transfer matrix, convergence score, through-current, and
+    pairwise locus currents (`locus_pair_current`).
+  - Calibration: `circuit_null` (genome-aware locus permutation or conductance-preserving rewire).
+  - Modules: `extract_circuit_modules`, an HDBSCAN-style superlevel filtration requiring
+    ≥ 2 independent loci.
+  - Sparse forest with the same weights: `pcsf_from_circuit`.
+  - LOCO tuning: `tune_circuit` and `tune_pcsf_readout` (Optuna TPE when `VIGOR[hpo]` is
+    installed).
 
 ## Examples
 

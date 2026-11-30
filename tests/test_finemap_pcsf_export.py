@@ -32,7 +32,7 @@ def _example():
 
 def test_export_correct_posterior_betas_per_counted_allele_and_conditional():
     X,fit,meta,ann=_example()
-    graph=finemap_pcsf_inputs(fit,X,meta,ann,genotype_dosage_allele='A2')
+    graph=finemap_pcsf_inputs(fit,X,meta,ann,genotype_dosage_allele='A2',node_level='variant')
     v=graph['variant_nodes'].set_index('snp')
     assert v.index.tolist()==['12:101','12:102','12:201']
     assert len(graph['variant_gene_edges'])==4
@@ -65,7 +65,7 @@ def test_export_correct_posterior_betas_per_counted_allele_and_conditional():
 
 def test_graph_gene_nodes_reuse_real_names_for_pcsf_and_no_double_counting():
     X,fit,meta,ann=_example()
-    g=finemap_pcsf_inputs(fit,X,meta,ann)
+    g=finemap_pcsf_inputs(fit,X,meta,ann,node_level='variant')
     assert 'GENEA' in set(g['pcsf_edges'].target)
     assert g['pcsf_prizes'].index.str.startswith('variant:').all()
     assert all(g['pcsf_edges'].cost>0)
@@ -144,3 +144,23 @@ def test_external_xqtl_links_connect_intergenic_variants_without_changing_betas(
     assert 'OTHER_GENE' not in set(out['gene_ranks'].gene) # GTF ranks untouched
     with pytest.raises(ValueError,match='requires snp'):
         finemap_pcsf_inputs(fit,X,meta,ann,additional_links=links.drop(columns=['cost']))
+
+
+def test_locus_level_export_uses_alpha_weighted_gene_probabilities():
+    X,fit,meta,ann=_example()
+    g=finemap_pcsf_inputs(fit,X,meta,ann)  # node_level='locus' is the default
+    nodes=g['locus_nodes'].set_index('node')
+    assert list(nodes.index)==['locus:1','locus:2']
+    e=g['locus_gene_edges'].set_index(['source','target']).p_gene_given_locus
+    # Effect 1 = {101 -> GENEA, 102 -> GENEA;GENEB}, uniform alpha (no alpha in the fit).
+    assert e[('locus:1','GENEA')]==pytest.approx(.75)
+    assert e[('locus:1','GENEB')]==pytest.approx(.25)
+    assert e[('locus:2','GENEB')]==pytest.approx(1.0)
+    pe=g['pcsf_edges'].set_index(['source','target']).cost
+    assert pe[('locus:1','GENEA')]==pytest.approx(-np.log(.75))
+    assert set(g['pcsf_prizes'].index)=={'locus:1','locus:2'}
+    assert (g['circuit_sources']>0).all()
+    fit2=dict(fit,component_diagnostics=pd.DataFrame({'effect':[1,2],'conditional_logbf':[4.,2.5]}))
+    g2=finemap_pcsf_inputs(fit2,X,meta,ann,locus_prior=.5)
+    assert g2['pcsf_prizes']['locus:1']==pytest.approx(4.)
+    assert g2['circuit_sources']['locus:1']==pytest.approx(1/(1+np.exp(-4.)))

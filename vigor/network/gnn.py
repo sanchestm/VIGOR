@@ -86,7 +86,7 @@ class _Graph:
   object
       Computed result from ``a``; see the summary and the called implementation for its labeled/numerical representation.
   """
-  e=self.edge_table;use=np.ones(len(e),bool) if relation is None else e.relation.astype(str).eq(str(relation)).to_numpy();a,_,_=edge_table_to_csr(e.loc[use],nodes=self.node_ids,cost_col=weight if weight in e else "__missing__",directed=directed or self.directed);return a
+  e=self.edge_table;use=np.ones(len(e),bool) if relation is None else e.relation.astype(str).eq(str(relation)).to_numpy();a,_,_=edge_table_to_csr(e.loc[use],nodes=self.node_ids,cost_col=weight if weight in e else "__missing__",directed=directed or self.directed,duplicates="max");return a
 def as_sparse_graph(graph,node_ids=None):
  """Convert inputs to sparse graph.
 
