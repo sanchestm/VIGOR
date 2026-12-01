@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 __all__ = ["PriorFamily", "build_prior_family", "pool_prior_weights", "loco_prior_weights",
-           "calibrate_functional_priors", "loadings_frame", "trait_matrix"]
+           "calibrate_functional_priors", "loadings_frame", "trait_matrix", "resolve_covariance_fit"]
 
 
 def loadings_frame(factor_loadings, trait_names):
@@ -48,6 +48,141 @@ def loadings_frame(factor_loadings, trait_names):
     if A.shape[0] != len(names):
         raise ValueError("factor_loadings must have one row per trait")
     return pd.DataFrame(A, index=names, columns=[f"F{k + 1}" for k in range(A.shape[1])])
+
+
+def resolve_covariance_fit(fit, trait_names):
+    """G, E, genetic factor loadings and Psi from a covariance fit or decomposition.
+
+    Accepts a :func:`vigor.genetic_varcov_PSD` result (Dataset or dict view; a
+    native FA/SFA fit keeps its own ``'factor'`` loadings and ``'diag'`` Psi,
+    used in their stored order and sign), a :func:`vigor.decompose_GE` result
+    (``{'G': {'loadings', 'specific_var'}, 'G_reconstructed', ...}`` or its
+    Dataset form with ``G_loadings``/``G_specific_var``). Everything is aligned to
+    ``trait_names`` by trait label (unlabelled arrays must already follow them).
+
+    Returns
+    -------
+    dict
+        ``G``, ``E`` (DataFrames or None), ``factor_loadings`` (DataFrame,
+        factors as columns, or None), ``factor_specific`` (Series or None),
+        ``source`` (str).
+    """
+    from .multivariate import _result_view
+    names = [str(x) for x in trait_names]
+    if isinstance(fit, (pd.DataFrame, np.ndarray)):
+        raise TypeError("covariance_fit must be a fit or decomposition; pass a matrix as G= or E=")
+    view = _result_view(fit)
+    if not hasattr(view, "get"):
+        raise TypeError("covariance_fit must be a covariance-fit result or a decomposition")
+
+    def positional(index, size):
+        """Unlabelled (RangeIndex/integer) axes of the right length are read by position."""
+        idx = pd.Index(index)
+        return len(idx) == size and (isinstance(idx, pd.RangeIndex) or idx.dtype.kind in "iu") \
+            and not set(map(str, idx)) & set(names)
+
+    def labels_of(M):
+        if not isinstance(M, pd.DataFrame) or positional(M.index, len(names)):
+            return None
+        return [str(x) for x in M.index]
+
+    def frame(M, lbl):
+        if M is None:
+            return None
+        if isinstance(M, dict) and len(M) and all(np.ndim(v) == 2 for v in M.values()):
+            M = sum((v if isinstance(v, pd.DataFrame) else pd.DataFrame(np.asarray(v, float))) for v in M.values())
+        if isinstance(M, pd.DataFrame) and positional(M.index, len(names)):
+            M = M.to_numpy(float)
+        if isinstance(M, pd.DataFrame):
+            D = M.copy()
+            D.index = D.index.map(str)
+            D.columns = D.columns.map(str)
+        else:
+            A = np.asarray(M, float)
+            if A.ndim != 2 or A.shape[0] != A.shape[1]:
+                return None
+            lab = lbl if lbl is not None and len(lbl) == len(A) else names
+            if len(lab) != len(A):
+                raise ValueError("unlabelled covariance does not match the number of traits")
+            D = pd.DataFrame(A, index=lab, columns=lab)
+        D = D.reindex(index=names, columns=names)
+        if D.isna().any().any():
+            raise ValueError("covariance_fit does not cover every fine-mapped trait")
+        return D
+
+    def is_matrix(M):
+        return isinstance(M, pd.DataFrame) or (not isinstance(M, dict) and M is not None and np.ndim(M) == 2)
+
+    Graw, Eraw = view.get("G"), view.get("E")
+    decG = Graw if isinstance(Graw, dict) and "loadings" in Graw else None
+    decE = Eraw if isinstance(Eraw, dict) and "loadings" in Eraw else None
+    comps = view.get("G_components")
+    if decG is not None:
+        Gm, src = view.get("G_reconstructed", decG.get("reconstructed")), "decompose_GE"
+    elif isinstance(comps, dict) and len(comps) > 1:
+        Gm, src = comps, "genetic_varcov_PSD (summed genetic components)"
+    elif is_matrix(Graw):
+        Gm, src = Graw, "genetic_varcov_PSD"
+    else:  # decompose_GE Dataset view: G/E attrs hold scalar fit fields
+        Gm, src = view.get("G_reconstructed"), "decompose_GE"
+    if decE is not None:
+        Em = view.get("E_reconstructed", decE.get("reconstructed"))
+    else:
+        Em = Eraw if is_matrix(Eraw) else view.get("E_reconstructed")
+    fit_lbl = labels_of(Gm) if isinstance(Gm, pd.DataFrame) else labels_of(Em) if isinstance(Em, pd.DataFrame) else None
+    G = frame(Gm, fit_lbl)
+    E = frame(Em, fit_lbl)
+    if fit_lbl is None and G is not None:
+        fit_lbl = names
+    L, psi, fnames = None, None, None
+    specs = view.get("component_specs") or {}
+    spec = specs.get("genetic") if isinstance(specs, dict) else None
+    if spec is None and isinstance(specs, dict) and len(specs) == 1:
+        spec = next(iter(specs.values()))
+    if spec is None:
+        spec = view.get("G_spec")
+    if isinstance(spec, dict) and spec.get("factor") is not None and np.ndim(spec.get("factor")) == 2:
+        L = np.asarray(spec["factor"], float)
+        psi = spec.get("diag")
+        fnames = spec.get("factor_names")
+        src += " + native factors"
+    elif decG is not None:
+        L, psi = decG.get("loadings"), decG.get("specific_var")
+        src += " + FA loadings"
+    elif view.get("G_loadings") is not None:
+        L, psi = view.get("G_loadings"), view.get("G_specific_var")
+        src += " + FA loadings"
+    loadings = None
+    specific = None
+    if L is not None:
+        if isinstance(L, pd.DataFrame) and positional(L.index, len(names)):
+            Ld = pd.DataFrame(L.to_numpy(float), index=fit_lbl if fit_lbl is not None else names,
+                              columns=[str(c) for c in L.columns])
+        elif isinstance(L, pd.DataFrame):
+            Ld = L.copy()
+            Ld.index = Ld.index.map(str)
+            Ld.columns = [str(c) for c in Ld.columns]
+        else:
+            A = np.asarray(L, float)
+            lab = fit_lbl if fit_lbl is not None and len(fit_lbl) == len(A) else names
+            cols = [str(c) for c in fnames] if fnames is not None and len(fnames) == A.shape[1] else \
+                [f"F{k + 1}" for k in range(A.shape[1])]
+            Ld = pd.DataFrame(A, index=lab, columns=cols)
+        loadings = Ld.reindex(names)
+        if loadings.isna().any().any():
+            raise ValueError("factor loadings do not cover every fine-mapped trait")
+        if psi is not None:
+            ps = pd.Series(np.asarray(psi, float).ravel(),
+                           index=Ld.index if len(np.ravel(psi)) == len(Ld) else names[:len(np.ravel(psi))])
+            if isinstance(psi, pd.Series) and not positional(psi.index, len(names)):
+                ps = psi.copy()
+                ps.index = ps.index.map(str)
+            specific = ps.reindex(names)
+            if specific.isna().any():
+                specific = None
+    if G is None and E is None and loadings is None:
+        raise ValueError("covariance_fit holds no G, E or genetic factor loadings")
+    return {"G": G, "E": E, "factor_loadings": loadings, "factor_specific": specific, "source": src}
 
 
 def trait_matrix(M, trait_names, name):

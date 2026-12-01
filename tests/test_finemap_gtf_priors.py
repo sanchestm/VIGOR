@@ -78,7 +78,7 @@ def test_region_uses_gtf_prior_and_scores_without_claiming_gene_posterior(tmp_pa
     out=fine_map_region(x,y,methods=('bayes',),L=2,
         gtf_path=path,gtf_contig_aliases={'12':'NC_test.1'},
         allow_unverified_assembly=True,bayes_kwargs={'max_iter':100,'tol':1e-4},
-        use_evidence_priors=False,hdbscan=False)
+        use_evidence_priors=False,hdbscan=False,ld_group_prior_mode='none')
     assert 'bayes' in out['fits']
     assert out['gene_scores'] is not None
     assert set(out['gene_scores'].gene)=={'GeneA','GeneB'}

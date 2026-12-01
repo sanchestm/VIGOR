@@ -245,6 +245,15 @@ fm.metadata['gene_scores'], fm.metadata['pcsf_inputs']['variant_nodes']
   `loco_prior_weights` pool them across regions, and `calibrate_functional_priors` learns SNP
   priors from independent annotations on held-out chromosomes.
 - **Factor outputs.** Fits report `factor_posterior` and `factor_effects`.
+- **`fine_map_region` defaults use every ingredient and every phenotyped animal.**
+  - `covariance_fit` (a `genetic_varcov_PSD` fit or a `decompose_GE` result) supplies G, E, the
+    stored FA/SFA loadings and Ψ.
+  - `kinship` (LOCO GRM) and `covariates` enter the Bayesian GLS likelihood.
+  - HDBSCAN LD groups set an equal-group prior and give `bayes_group_pip`.
+  - `haplotype_graph` adds radix-DAG haplotype nodes as joint candidates (`haplotype_pip`).
+  - The auxiliary rankers (ridge, elastic net, sparse group, LightGBM) use a Gaussian
+    conditional-mean fill of missing phenotype cells (`auxiliary_missing='impute'`).
+  - The result reports `n_used`/`n_complete`, and the wrapper reports `n_used_samples`.
 - **Residual covariance (complete case).** The full trait residual covariance is estimated with
   light shrinkage toward the null diagonal (`residual_covariance='fit'`).
 - **Credible sets.** Raw sets are kept. `selected_credible_sets` adds a screen (log BF ≥ log 10

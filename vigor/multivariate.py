@@ -10186,11 +10186,37 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
                     lightgbm_sparse_top_k=256,gtf_path=None,gtf_variant_metadata=None,
                     variant_assembly=None,annotation_assembly=None,gtf_contig_aliases=None,
                     allow_unverified_assembly=False,gtf_feature_weights=None,
-                    ld_group_prior_mode='none',bayes_kwargs=None,
+                    ld_group_prior_mode='equal_group',bayes_kwargs=None,
                     pcsf_export=False,pcsf_genotype_dosage_allele=None,
                     pcsf_link_cost=0.05,pcsf_additional_links=None,pcsf_node_level='locus',
-                    pcsf_locus_prior=0.5):
+                    pcsf_locus_prior=0.5,covariance_fit=None,kinship=None,covariates=None,
+                    factor_loadings=None,factor_specific=None,prior_z=None,haplotype_graph=None,
+                    haplotype_prior_mass=.5,auxiliary_missing='impute'):
     """Final native fine mapper including LD-group sparse ElasticNet.
+
+    Default behaviour uses every available ingredient and every phenotyped animal:
+
+    - **All animals, all traits.** The Bayesian fit uses the observed-data likelihood
+      whenever any phenotype cell is missing (no complete-case deletion). The auxiliary
+      rankers (ridge, elastic net, sparse group, LightGBM) get the Gaussian
+      conditional-mean fill of :func:`vigor.finemap_observed.conditional_impute_traits`
+      (``auxiliary_missing='impute'``; ``'complete'`` restores complete-case).
+    - **Covariance, genetic factors.** ``covariance_fit`` (a ``genetic_varcov_PSD`` fit or a
+      ``decompose_GE`` result) supplies G, E, the stored FA/SFA loadings (original order
+      and sign) and Psi unless given explicitly (``G``, ``E``, ``factor_loadings``,
+      ``factor_specific``); they set the effect priors and factor outputs.
+    - **Kinship, covariates.** ``kinship`` (the LOCO GRM of the region's chromosome) and
+      ``covariates`` enter the Bayesian GLS likelihood.
+    - **LD (1 - r^2).** Enters exactly through the joint likelihood (each effect is fitted
+      conditional on the others); r/r^2 also set credible-set purity.
+    - **HDBSCAN LD groups.** ``ld_group_prior_mode='equal_group'`` (default) gives each LD
+      group equal prior mass so large perfect-LD blocks do not dominate; group-level
+      posterior inclusion is reported as ``bayes_group_pip`` / ``fits['bayes']['ld_group_pip']``.
+    - **Haplotype graph.** ``haplotype_graph`` (from :func:`build_haplotype_radix_dag`) adds
+      its node-path features as candidate causal units in a joint SNP + haplotype fit
+      (``fits['bayes_haplotype']``, ranking column ``joint_snp_pip`` and
+      ``haplotype_pip``), with ``haplotype_prior_mass`` of the prior on haplotype nodes.
+
 
     Parameters
     ----------
@@ -10363,6 +10389,28 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
     """
     if noe is None and isinstance(coding,pd.DataFrame) and any(str(c).startswith('NOE_') for c in coding.columns):noe=coding
     X=genotypes.copy() if isinstance(genotypes,pd.DataFrame) else pd.DataFrame(genotypes);Y=traits.copy() if isinstance(traits,pd.DataFrame) else pd.DataFrame(traits);ldz=_resolve_finemap_ld(X,ld=ld,ld_r=ld_r,ld_r2=ld_r2);clusters=(cluster_variant_ld(ldz['r2'],threshold=ld_threshold,use_hdbscan=hdbscan) if ld_clusters is None else ld_clusters.copy());evidence=evidence_prior_weights(X.columns,coding=coding,eqtl=eqtl,xqtl=xqtl,phewas=phewas,noe=noe,alphagenome=alphagenome,weights=evidence_weights) if use_evidence_priors else None;ranks=pd.DataFrame(index=X.columns.map(_normalize_snp_id));fits={};errors={}
+    if auxiliary_missing not in {'impute','complete'}:raise ValueError("auxiliary_missing must be 'impute' or 'complete'")
+    if not 0<=float(haplotype_prior_mass)<1:raise ValueError('haplotype_prior_mass must lie in [0,1)')
+    resolved=None
+    if covariance_fit is not None:
+        from .finemap_priors import resolve_covariance_fit
+        resolved=resolve_covariance_fit(covariance_fit,Y.columns)
+        G=resolved['G'] if G is None else G
+        E=resolved['E'] if E is None else E
+        factor_loadings=resolved['factor_loadings'] if factor_loadings is None else factor_loadings
+        factor_specific=resolved['factor_specific'] if factor_specific is None else factor_specific
+    if isinstance(G,pd.DataFrame) or isinstance(E,pd.DataFrame):
+        from .finemap_priors import trait_matrix
+        G=trait_matrix(G,Y.columns,'G') if G is not None else None
+        E=trait_matrix(E,Y.columns,'E') if E is not None else None
+    n_used=int(Y.notna().any(axis=1).sum());n_complete=int(Y.notna().all(axis=1).sum())
+    aux_methods={'ridge','elasticnet','sparse_group','lightgbm','lightgbm_sparse'}&set(methods)
+    if auxiliary_missing=='impute' and n_complete<n_used and aux_methods:
+        from .finemap_observed import conditional_impute_traits
+        dense=lambda M:M is not None and not isinstance(M,dict) and np.ndim(M)==2
+        Y_aux=conditional_impute_traits(Y,G if dense(G) and dense(E) else None,E if dense(G) and dense(E) else None)
+    else:
+        Y_aux=Y
     # Explicit positional GTF-derived priors; annotations are not independent
     # likelihood observations or calibrated causal-gene probabilities.
     gene_annotations=None;gene_scores=None;pcsf_inputs=None
@@ -10397,17 +10445,50 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
         from .finemap.gtf_priors import equal_ld_group_prior,gene_interval_scores
         pw=np.ones(X.shape[1]) if evidence is None else evidence['prior_weights'].reindex(ranks.index).to_numpy(float)
         if gtf_w is not None:pw=pw*gtf_w
+        glab=(clusters.reindex(X.columns.astype(str)).ld_group.astype(object) if 'ld_group' in clusters
+              else pd.Series(np.nan,index=X.columns.astype(str),dtype=object))
+        glab=glab.where(glab.notna(),pd.Series([f'singleton_{i}' for i in range(len(glab))],index=glab.index)).astype(str)
         if ld_group_prior_mode=='equal_group':
-            group_labels=clusters.reindex(X.columns.astype(str)).ld_group
-            pw=equal_ld_group_prior(pw,group_labels)
+            pw=equal_ld_group_prior(pw,glab.to_numpy())
         pw=pw/pw.sum()
-        extra_kw={} if bayes_kwargs is None else dict(bayes_kwargs)
+        base_kw=dict(kinship=kinship,covariates=covariates,factor_loadings=factor_loadings,
+                     factor_specific=factor_specific,prior_z=prior_z)
+        base_kw.update({} if bayes_kwargs is None else dict(bayes_kwargs))
         z=multitrait_bayes_finemap(X,Y,G=G,E=E,heritability=heritability,
             prior_weights=pw,L=L,coverage=coverage,prior_scales=bayes_prior_scales,
             ld_r=ldz['r'],ld_r2=ldz['r2'],ld_clusters=clusters,
-            random_state=random_state,**extra_kw)
+            random_state=random_state,**base_kw)
         fits['bayes']=z
         ranks['bayes_pip']=z['pip'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp').pip
+        # Group-level inclusion: P(an effect sits in LD group g) = 1 - prod_l (1 - sum_{j in g} alpha_lj).
+        an=z.get('alpha_nonnull',z['alpha']).reindex(columns=list(map(str,X.columns)))
+        gmass=an.T.groupby(glab.to_numpy()).sum()
+        gpip=(1-np.prod(1-gmass.clip(0,1).to_numpy(),axis=1))
+        gpip=pd.Series(gpip,index=gmass.index,name='ld_group_pip')
+        z['ld_group_pip']=gpip
+        ranks['bayes_group_pip']=gpip.reindex(glab.to_numpy()).to_numpy()
+        if haplotype_graph is not None:
+            from .finemap.graph import haplotype_graph_features
+            Hdf,hmeta=haplotype_graph_features(haplotype_graph,format='pandas')
+            Hd=Hdf.sparse.to_dense().astype(float) if hasattr(Hdf,'sparse') else Hdf.astype(float)
+            Hd.index=Hd.index.astype(str)
+            Hd=Hd.reindex(X.index.astype(str));Hd.index=X.index
+            Hd.columns=[f'hap:{c}' for c in Hd.columns]
+            used_rows=Y.notna().any(axis=1) if (n_complete<n_used or kinship is not None or covariates is not None) else Y.notna().all(axis=1)
+            Hd=Hd.loc[:,Hd.loc[used_rows].notna().any(axis=0)]
+            if Hd.shape[1]:
+                h=Hd.shape[1];hm=float(haplotype_prior_mass)
+                pj=np.r_[pw*(1-hm),np.full(h,hm/h)] if hm>0 else np.r_[pw,np.zeros(h)]
+                Xj=pd.concat([X,Hd],axis=1)
+                try:
+                    zj=multitrait_bayes_finemap(Xj,Y,G=G,E=E,heritability=heritability,prior_weights=pj/pj.sum(),
+                        L=L,coverage=coverage,prior_scales=bayes_prior_scales,random_state=random_state,**base_kw)
+                    zj['haplotype_metadata']=hmeta
+                    fits['bayes_haplotype']=zj
+                    jp=zj['pip'].set_index('snp').pip
+                    ranks['joint_snp_pip']=jp.reindex(list(map(str,X.columns))).to_numpy()
+                    zj['haplotype_pip']=jp.reindex(list(Hd.columns)).rename('haplotype_pip')
+                except Exception as exc:errors['bayes_haplotype']=str(exc)
         if gene_annotations is not None:
             gene_scores=gene_interval_scores(z['pip'].set_index('snp').pip,gene_annotations)
             # ranks.index is X.columns normalized (chr prefix stripped) in the same order.
@@ -10420,25 +10501,29 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
                     node_level=pcsf_node_level,locus_prior=pcsf_locus_prior)
     for key,fun,col in [('ridge',multitrait_ridge_finemap,'ridge_l2'),('elasticnet',multitrait_elasticnet_finemap,'elasticnet_l2')]:
         if key in methods:
-            try:z=fun(X,Y,G=G,E=E,heritability=heritability,random_state=random_state,shap_mode=shap_mode,compute_shap=compute_linear_shap);fits[key]=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[key]=r[col];ranks[key+'_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
+            try:z=fun(X,Y_aux,G=G,E=E,heritability=heritability,random_state=random_state,shap_mode=shap_mode,compute_shap=compute_linear_shap);fits[key]=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[key]=r[col];ranks[key+'_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
             except Exception as exc:errors[key]=str(exc)
     if 'sparse_group' in methods:
         try:
-            sk={} if sparse_group_kwargs is None else dict(sparse_group_kwargs);z=multitrait_sparse_group_elasticnet_finemap(X,Y,G=G,E=E,heritability=heritability,ld_clusters=clusters,ld_r2=ldz['r2'],random_state=random_state,compute_shap=compute_linear_shap,shap_mode=shap_mode,**sk);fits['sparse_group']=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks['sparse_group']=r.sparse_group_l2;ranks['sparse_group_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
+            sk={} if sparse_group_kwargs is None else dict(sparse_group_kwargs);z=multitrait_sparse_group_elasticnet_finemap(X,Y_aux,G=G,E=E,heritability=heritability,ld_clusters=clusters,ld_r2=ldz['r2'],random_state=random_state,compute_shap=compute_linear_shap,shap_mode=shap_mode,**sk);fits['sparse_group']=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks['sparse_group']=r.sparse_group_l2;ranks['sparse_group_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
         except Exception as exc:errors['sparse_group']=str(exc)
     for _key,_topk in [('lightgbm',None),('lightgbm_sparse',lightgbm_sparse_top_k)]:
         if _key in methods:
             try:
-                z=lightgbm_multitrait_finemap(X,Y,G=G,E=E,heritability=heritability,random_state=random_state,model_kwargs=lightgbm_kwargs,covariance_mode='canonical',sparse_top_k=_topk);fits[_key]=z
+                z=lightgbm_multitrait_finemap(X,Y_aux,G=G,E=E,heritability=heritability,random_state=random_state,model_kwargs=lightgbm_kwargs,covariance_mode='canonical',sparse_top_k=_topk);fits[_key]=z
                 rr=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[_key+'_shap']=rr.mean_abs_oof_shap
                 if 'selection_frequency' in rr:ranks[_key+'_selection_frequency']=rr.selection_frequency
                 gt,vs=ld_group_shap_summary(z['oof_shap'],clusters,z['ranking'].snp.tolist() if False else X.columns.astype(str).tolist());z['ld_group_shap']=gt;ranks[_key+'_ld_group_shap']=vs.reindex(X.columns.astype(str)).to_numpy()
             except Exception as exc:errors[_key]=str(exc)
-    ctab=clusters.copy();ctab.index=ctab.index.map(_normalize_snp_id);ranks=ranks.join(ctab[['ld_component','hdbscan_cluster','hdbscan_confidence','ld_group']],how='left');num=ranks.select_dtypes(include=np.number).drop(columns=['ld_component','hdbscan_cluster','hdbscan_confidence'],errors='ignore');norm=num.rank(pct=True).fillna(0.);stat=norm.mean(1) if len(norm.columns) else pd.Series(0.,index=ranks.index)
+    ctab=clusters.copy();ctab.index=ctab.index.map(_normalize_snp_id);ranks=ranks.join(ctab[['ld_component','hdbscan_cluster','hdbscan_confidence','ld_group']],how='left');num=ranks.select_dtypes(include=np.number).drop(columns=['ld_component','hdbscan_cluster','hdbscan_confidence','bayes_group_pip','joint_snp_pip'],errors='ignore');norm=num.rank(pct=True).fillna(0.);stat=norm.mean(1) if len(norm.columns) else pd.Series(0.,index=ranks.index)
     if evidence is not None:
         ev=evidence['evidence_score'].rank(pct=True).reindex(ranks.index).fillna(0.);ranks=ranks.join(evidence['components'],how='left').join(evidence['prior_weights'].rename('evidence_prior'),how='left');ranks['consensus_score']=.85*stat+.15*ev
     else:ranks['consensus_score']=stat
-    return {'ranking':ranks.sort_values('consensus_score',ascending=False),'fits':fits,'evidence':evidence,'ld':ldz,'ld_source':ldz.get('source','unknown'),'ld_signed_r_available':bool(ldz.get('signed_r_available',True)),'ld_clusters':clusters,'ld_cluster_summary':summarize_ld_clusters(clusters,ldz['r2']),'errors':errors,'version':V3_1_NATIVE_FINEMAP_VERSION,'gene_annotations':gene_annotations,'gene_scores':gene_scores,'gtf_assembly_unverified':(gene_annotations is not None and not bool(gene_annotations.assembly_verified.iloc[0])),'ld_group_prior_mode':ld_group_prior_mode,'pcsf_inputs':pcsf_inputs}
+    return {'ranking':ranks.sort_values('consensus_score',ascending=False),'fits':fits,'evidence':evidence,'ld':ldz,'ld_source':ldz.get('source','unknown'),'ld_signed_r_available':bool(ldz.get('signed_r_available',True)),'ld_clusters':clusters,'ld_cluster_summary':summarize_ld_clusters(clusters,ldz['r2']),'errors':errors,'version':V3_1_NATIVE_FINEMAP_VERSION,'gene_annotations':gene_annotations,'gene_scores':gene_scores,'gtf_assembly_unverified':(gene_annotations is not None and not bool(gene_annotations.assembly_verified.iloc[0])),'ld_group_prior_mode':ld_group_prior_mode,'pcsf_inputs':pcsf_inputs,
+            'n_used':n_used,'n_complete':n_complete,'auxiliary_missing':auxiliary_missing,
+            'auxiliary_imputed_cells':int(Y.isna().to_numpy().sum()-Y_aux.isna().to_numpy().sum()),
+            'covariance_source':None if resolved is None else resolved['source'],
+            'bayes_likelihood':fits.get('bayes',{}).get('likelihood') if 'bayes' in fits else None}
 
 # ============================================================================
 # v3.1.4 native fine-mapping evidence adapters

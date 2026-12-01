@@ -33,7 +33,7 @@ from scipy.special import logsumexp
 
 from .finemap_priors import loadings_frame, trait_matrix
 
-__all__ = ["observed_bayes_finemap", "estimate_residual_covariance"]
+__all__ = ["observed_bayes_finemap", "estimate_residual_covariance", "conditional_impute_traits"]
 
 
 def _sym(a):
@@ -82,6 +82,42 @@ def estimate_residual_covariance(Y, covariates=None, *, floor=1e-6):
     S = S.to_numpy()
     w, V = np.linalg.eigh(_sym(S))
     return _sym((V * np.maximum(w, float(floor) * max(float(np.mean(np.diag(S))), 1e-300))) @ V.T)
+
+
+def conditional_impute_traits(Y, G=None, E=None):
+    """Gaussian conditional-mean fill of missing phenotype cells (auxiliary rankers only).
+
+    ``E[y_mis | y_obs] = mu_m + S_mo S_oo^-1 (y_obs - mu_o)`` per missingness
+    pattern, with ``S = G + E`` (phenotypic covariance of the null fit) or the
+    pairwise-complete phenotypic covariance. Animals with no observed trait stay
+    NaN. This lets the predictive rankers (ridge, elastic net, sparse group,
+    LightGBM) use every phenotyped animal; it is *not* used by the Bayesian
+    fine-mapper, whose observed-data likelihood needs no imputation, and imputed
+    cells are not independent measurements.
+    """
+    Yd = pd.DataFrame(Y).astype(float)
+    V = Yd.to_numpy()
+    mu = np.nanmean(V, axis=0)
+    if G is not None and E is not None:
+        S = np.asarray(G, float) + np.asarray(E, float)
+    else:
+        S = Yd.cov(min_periods=3).to_numpy()
+        S = np.where(np.isfinite(S), S, 0.0)
+    w, Q = np.linalg.eigh(_sym(S))
+    S = (Q * np.maximum(w, 1e-8 * max(float(np.mean(np.diag(S))), 1e-300))) @ Q.T
+    O = np.isfinite(V)
+    out = V.copy()
+    todo = O.any(axis=1) & ~O.all(axis=1)
+    if todo.any():
+        keys, inv = np.unique(O[todo], axis=0, return_inverse=True)
+        rows = np.flatnonzero(todo)
+        inv = np.asarray(inv).ravel()
+        for g, key in enumerate(keys):
+            r = rows[inv == g]
+            o, m = np.flatnonzero(key), np.flatnonzero(~key)
+            B = np.linalg.solve(S[np.ix_(o, o)], S[np.ix_(o, m)])
+            out[np.ix_(r, m)] = mu[m][None, :] + (V[np.ix_(r, o)] - mu[o][None, :]) @ B
+    return pd.DataFrame(out, index=Yd.index, columns=Yd.columns)
 
 
 class _PatternPrecision:

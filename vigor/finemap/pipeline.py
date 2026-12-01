@@ -145,6 +145,15 @@ def fine_map_region(genotypes,traits,*,trait_subset=None,**kwargs):
     if not pd.Index(selected).isin(Y.columns).all():raise ValueError('unknown trait in trait_subset')
     for name in ('G','E'):
         if name in kwargs:kwargs[name]=_select_covariance(kwargs[name],names,selected,name)
+    # Unlabelled per-trait inputs follow the full trait order; subset them by position.
+    # Labelled DataFrames/Series are aligned by trait label downstream.
+    pos=[names.index(s) for s in selected]
+    for name,axis in (('factor_loadings',0),('factor_specific',0),('prior_z',1)):
+        v=kwargs.get(name)
+        if v is None or isinstance(v,(pd.DataFrame,pd.Series,dict)):continue
+        a=np.asarray(v,float)
+        if a.ndim>=1 and a.shape[axis]==len(names):
+            kwargs[name]=np.take(a,pos,axis=axis)
     h=kwargs.get('heritability')
     if h is not None:
         if isinstance(h,pd.Series):
@@ -161,6 +170,7 @@ def fine_map_region(genotypes,traits,*,trait_subset=None,**kwargs):
     result=result if isinstance(result,FineMapResult) else FineMapResult.from_legacy(result)
     result.metadata.update(selected_traits=selected,joint_multitrait=len(selected)>1,
         n_input_samples=len(Y),n_complete_samples=int(np.isfinite(Y.to_numpy(float)).all(axis=1).sum()),
+        n_used_samples=int(np.isfinite(Y.to_numpy(float)).any(axis=1).sum()),
         inclusion_interpretation='joint response-vector inclusion; not a colocalization probability')
     return result
 
