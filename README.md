@@ -226,9 +226,27 @@ fm = vigor.fine_map_region(X, Y, methods=('bayes',), L=4,
 fm.metadata['gene_scores'], fm.metadata['pcsf_inputs']['variant_nodes']
 ```
 
-- **Residual covariance.** The native multi-trait IBSS now estimates the full trait residual
-  covariance, including posterior effect uncertainty, with light shrinkage toward the null
-  diagonal (`residual_covariance='fit'`, the default). `'diagonal'` restores the old behaviour.
+- **Observed-data likelihood.** `likelihood='observed'` (chosen automatically whenever
+  complete-case deletion would drop animals, or when `kinship`/`covariates` are given) fits
+  every animal with at least one trait through the GLS likelihood of the multivariate GWAS null.
+  - It handles missing cells, covariates and, optionally, the LOCO `kinship` GRM
+    (`gls='approx'` by default, or `'exact'`); G and E stay fixed at the genome-wide fit.
+  - IBSS runs on the sufficient statistics s = D'Py and H_jj = D_j'PD_j, with matrix-free
+    residual updates.
+  - The complete-case path warns when it drops more than `max_drop_fraction` of the animals.
+- **Priors.** They are in trait units (scale = fraction of trait variance per standardized
+  genotype):
+  - per-trait singletons, E-shaped, G;
+  - one component per stored FA/SFA factor (`factor_loadings`, which keep their names and
+    orientation), mixed factors, Ψ (`factor_specific`);
+  - an independent fallback, data-driven shapes from genome-wide `prior_z`, and a null
+    component.
+- **Prior weights.** Mixture weights are learned by EM. `pool_prior_weights` and
+  `loco_prior_weights` pool them across regions, and `calibrate_functional_priors` learns SNP
+  priors from independent annotations on held-out chromosomes.
+- **Factor outputs.** Fits report `factor_posterior` and `factor_effects`.
+- **Residual covariance (complete case).** The full trait residual covariance is estimated with
+  light shrinkage toward the null diagonal (`residual_covariance='fit'`).
 - **Credible sets.** Raw sets are kept. `selected_credible_sets` adds a screen (log BF ≥ log 10
   and min |r| ≥ 0.5); it is not a calibrated test unless `null_permutations` is set.
 - **GTF priors.** Optional CDS/exon/gene-body prior weights and per-gene PIP summaries.

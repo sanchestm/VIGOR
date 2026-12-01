@@ -103,6 +103,10 @@ from .simulate import (GenomicSimulationResult, simulate_genotypes, gcta_codings
                        simulate_genotypes_to_zarr, simulate_from_zarr,
                        simulate_packed_cohort, genotype_panel)
 
+from .finemap_priors import (PriorFamily, build_prior_family, pool_prior_weights, loco_prior_weights,
+                             calibrate_functional_priors)
+from .finemap_observed import observed_bayes_finemap, estimate_residual_covariance
+
 __version__ = "2.12.1"
 
 # Public exports computed after all imports, including GRM and factor APIs.

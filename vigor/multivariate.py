@@ -9017,8 +9017,35 @@ def multitrait_bayes_finemap(genotypes,traits,*,G=None,E=None,heritability=None,
                               estimate_residual_scale=True,return_effects=True,
                               residual_covariance=None,covariance_shrinkage=None,covariance_floor=1e-8,
                               residual_update_interval=1,cs_min_logbf=np.log(10.),cs_min_abs_r=.5,
-                              null_permutations=0,significance_level=.05):
+                              null_permutations=0,significance_level=.05,likelihood='auto',kinship=None,
+                              covariates=None,gls='approx',n_calibration=32,factor_loadings=None,
+                              factor_specific=None,prior_z=None,prior_families=None,null_component=True,
+                              mixture_weight_mode='global',weight_pseudocount=1.0,min_nonnull_mass=.5,
+                              max_drop_fraction=.2,solver_tol=1e-8):
     """Native multi-trait sum-of-single-effects (IBSS) fine mapper.
+
+    Likelihood (``likelihood``)
+        'complete' fits complete phenotype rows (iid rows, residual covariance
+        fitted by ECM; warns when complete-case deletion drops more than
+        ``max_drop_fraction`` of the animals with any trait). 'observed' uses every
+        animal with at least one trait through the observed-data GLS likelihood
+        of :mod:`vigor.finemap_observed` (missing cells, ``covariates``, and the
+        LOCO ``kinship`` GRM with ``gls`` 'approx' or 'exact'; E and G fixed at the
+        genome-wide null fit). 'auto' picks 'observed' when any row would be
+        dropped or kinship/covariates are supplied, else 'complete'.
+    Priors
+        Built by :func:`vigor.finemap_priors.build_prior_family` in trait units:
+        per-trait singletons, E-shaped, G, one component per stored FA/SFA factor
+        (``factor_loadings`` columns keep their names and orientation), mixed
+        factors, ``factor_specific`` (Psi), an independent fallback, data-driven
+        shapes from genome-wide ``prior_z`` and an optional null component
+        (``null_component``), each over ``prior_scales``. ``prior_families``
+        restricts the families. ``mixture_weight_mode='global'`` learns the mixture
+        weights by EM (Dirichlet prior of ``weight_pseudocount`` per component);
+        pass pooled weights from :func:`vigor.finemap_priors.pool_prior_weights`
+        as ``prior_mixture_weights`` with ``mixture_weight_mode='fixed'``.
+    With a null component, PIPs and ``alpha_nonnull`` use the non-null inclusion
+    mass, and ``selected_credible_sets`` additionally need ``min_nonnull_mass``.
 
     The likelihood is fit in the generalized G/E canonical trait basis. Each single effect
     chooses one SNP but carries a multivariate effect vector. The prior is a mixture of
@@ -9151,14 +9178,31 @@ def multitrait_bayes_finemap(genotypes,traits,*,G=None,E=None,heritability=None,
         Result fields: ``pip``, ``alpha``, ``credible_sets``, ``credible_set_indices``, ``coef``, ``posterior_mean_canonical``, ``canonical_basis``, ``prior_covariances``, ``prior_unit_policy``, ``prior_mixture_weights``, ``prior_weights``, ``ld_r``, ``ld_r2``, ``conditional_logbf_trace``, ``convergence_trace``, ``trace_interpretation``, ``converged``, ``n_iter``, ``x_mean``, ``x_scale``, ``y_mean``, ``version``. Field arrays preserve the corresponding input axis order.
     """
     from .finemap_ibss import fit_ibss
+    from .finemap_priors import build_prior_family
     Xcheck=np.asarray(genotypes,float);Ycheck=np.asarray(traits,float)
     if Xcheck.ndim!=2 or Ycheck.ndim not in (1,2) or len(Xcheck)!=len(Ycheck) or not Xcheck.shape[1]:
         raise ValueError('genotypes must be n by p and traits n by t with matching rows and nonempty axes')
     if Ycheck.ndim==2 and Ycheck.shape[1]==0:raise ValueError('traits must have at least one column')
     if np.isinf(Xcheck).any():raise ValueError('infinite genotype dosage is not supported')
-    complete=np.isfinite(Ycheck).all(1) if Ycheck.ndim==2 else np.isfinite(Ycheck)
-    if not complete.any() or np.isnan(Xcheck[complete]).all(0).any():
-        raise ValueError('no complete phenotype rows or an entirely missing genotype column')
+    if likelihood not in {'auto','complete','observed'}:raise ValueError("likelihood must be auto, complete or observed")
+    if mixture_weight_mode not in {'global','fixed'}:raise ValueError("mixture_weight_mode must be 'global' or 'fixed'")
+    Y2=Ycheck[:,None] if Ycheck.ndim==1 else Ycheck
+    complete=np.isfinite(Y2).all(1);anyobs=np.isfinite(Y2).any(1)
+    if likelihood=='auto':
+        # Permutation calibration needs exchangeable complete rows, so it keeps the complete-case path.
+        likelihood='observed' if (not null_permutations and (kinship is not None or covariates is not None
+                                  or complete.sum()<anyobs.sum())) else 'complete'
+    if likelihood=='complete' and (kinship is not None or covariates is not None):
+        raise ValueError('kinship and covariates need likelihood="observed"')
+    tnames_all=list(map(str,traits.columns)) if isinstance(traits,pd.DataFrame) else [f'trait{j}' for j in range(Y2.shape[1])]
+    families=tuple(prior_families) if prior_families is not None else ("singleton","E_shaped","G","factor","factor_mix","specific","independent","data_driven")
+    def mix_weights(fam):
+        if prior_mixture_weights is None:return None
+        if isinstance(prior_mixture_weights,pd.Series):
+            w=prior_mixture_weights.reindex(fam.names)
+            if w.isna().any():raise ValueError('prior_mixture_weights must name every prior component')
+            return w.to_numpy(float)
+        return np.asarray(prior_mixture_weights,float)
     if isinstance(genotypes,pd.DataFrame) and isinstance(traits,pd.DataFrame) and not genotypes.index.equals(traits.index):
         raise ValueError('genotype and phenotype sample labels/order must match')
     for value,name,minimum in [(L,'L',1),(max_iter,'max_iter',1),(residual_update_interval,'residual_update_interval',1),(null_permutations,'null_permutations',0)]:
@@ -9170,21 +9214,46 @@ def multitrait_bayes_finemap(genotypes,traits,*,G=None,E=None,heritability=None,
         raise ValueError('covariance_shrinkage must be a nonnegative pseudo-count')
     if not np.isfinite(cs_min_logbf) or not 0<=cs_min_abs_r<=1 or not 0<significance_level<1:
         raise ValueError('invalid credible-set selection controls')
-    mode=('fit' if estimate_residual_scale else 'provided') if residual_covariance is None else residual_covariance
-    if mode not in {'fit','provided','diagonal'}:raise ValueError('residual_covariance must be fit, provided or diagonal')
     scales=np.asarray(prior_scales,float)
     if scales.ndim!=1 or not len(scales) or not np.isfinite(scales).all() or (scales<=0).any():
         raise ValueError('prior_scales must be a nonempty positive finite sequence')
-    z=_prepare_finemap_xy(genotypes,traits);X=z['Xs'];Y=z['Y0'];n,p=X.shape;t=Y.shape[1];cb,Wlist,Wnames=_native_prior_covariances(G,E,heritability,t,prior_scales);T,Tinv=cb['transform'],cb['inverse_transform'];Yc=Y@T
-    prior_unit_policy='provided_G_E_canonical_units'
-    if G is None and E is None:
-        # With no supplied covariance, the canonical basis alone has no trait
-        # units. A fixed s*I prior in raw units made PIPs depend on changing
-        # centimetres to millimetres. Use only fitted complete training rows
-        # to express dimensionless prior scales as fractions of trait variance.
-        prior_sd=np.sqrt(np.maximum(np.var(Yc,axis=0,ddof=1),1e-12))
-        Wlist=[W*prior_sd[:,None]*prior_sd[None,:] for W in Wlist]
-        prior_unit_policy='empirical_canonical_trait_variance_when_G_E_missing'
+    if likelihood=='observed':
+        if null_permutations:raise ValueError('null_permutations needs exchangeable complete rows; use likelihood="complete"')
+        from .finemap_observed import observed_bayes_finemap
+        fam=build_prior_family(tnames_all,G=G,E=E,Y=Y2,factor_loadings=factor_loadings,factor_specific=factor_specific,
+            prior_z=prior_z,scales=prior_scales,families=families,null_component=null_component)
+        snp_names=list(map(str,genotypes.columns)) if isinstance(genotypes,pd.DataFrame) else [f'v{j}' for j in range(Xcheck.shape[1])]
+        if isinstance(prior_weights,pd.Series):prior_weights=prior_weights.reindex(snp_names).to_numpy(float)
+        def ld_array_obs(v):
+            if v is None:return None
+            if isinstance(v,pd.DataFrame):v=v.loc[snp_names,snp_names]
+            return np.nan_to_num(np.asarray(v,float))
+        out=observed_bayes_finemap(genotypes,traits,fam,prior_weights=prior_weights,mixture_weights=mix_weights(fam),
+            L=L,coverage=coverage,max_iter=max_iter,tol=tol,covariates=covariates,E=E,G=G,kinship=kinship,gls=gls,
+            n_calibration=n_calibration,solver_tol=solver_tol,mixture_weight_mode=mixture_weight_mode,
+            weight_pseudocount=weight_pseudocount,ld_r=ld_array_obs(ld_r),ld_r2=ld_array_obs(ld_r2),
+            cs_min_logbf=cs_min_logbf,cs_min_abs_r=cs_min_abs_r,min_nonnull_mass=min_nonnull_mass,
+            factor_loadings=factor_loadings)
+        out['version']=V3_1_NATIVE_FINEMAP_VERSION;out['prior_family']=fam.metadata
+        return out
+    dropped=anyobs.sum()-complete.sum()
+    if anyobs.sum() and dropped/anyobs.sum()>float(max_drop_fraction):
+        used=pd.Series(np.isfinite(Y2[complete]).sum(0),index=tnames_all).to_dict()
+        warnings.warn(f'complete-case fine mapping drops {int(dropped)} of {int(anyobs.sum())} animals with phenotypes '
+                      f'(animals used per trait: {used}); likelihood="observed" uses them all',RuntimeWarning,stacklevel=2)
+    if not complete.any() or np.isnan(Xcheck[complete]).all(0).any():
+        raise ValueError('no complete phenotype rows or an entirely missing genotype column')
+    mode=('fit' if estimate_residual_scale else 'provided') if residual_covariance is None else residual_covariance
+    if mode not in {'fit','provided','diagonal'}:raise ValueError('residual_covariance must be fit, provided or diagonal')
+    z=_prepare_finemap_xy(genotypes,traits);X=z['Xs'];Y=z['Y0'];n,p=X.shape;t=Y.shape[1]
+    cb=trait_genetic_canonical_basis(G,E,heritability,n_traits=t);T,Tinv=cb['transform'],cb['inverse_transform'];Yc=Y@T
+    # Priors live in trait units (scale = fraction of trait variance per standardized
+    # genotype, so rescaling a trait leaves PIPs unchanged); the likelihood is fitted in
+    # the canonical basis, where an effect b becomes b T and its prior T' W T.
+    fam=build_prior_family(z['traits'],G=G,E=E,Y=Y,factor_loadings=factor_loadings,factor_specific=factor_specific,
+        prior_z=prior_z,scales=prior_scales,families=families,null_component=null_component)
+    Wnames=list(fam.names);W_trait=list(fam.covariances);Wlist=[_symmetrize(T.T@W@T) for W in W_trait]
+    prior_unit_policy='trait_units_fraction_of_variance_per_standardized_genotype'
     if len(set(z['snps']))!=p:raise ValueError('variant labels must be unique')
     def weights(values,names):
         if isinstance(values,pd.Series):
@@ -9194,14 +9263,18 @@ def multitrait_bayes_finemap(genotypes,traits,*,G=None,E=None,heritability=None,
         if a.shape!=(len(names),) or not np.isfinite(a).all() or (a<0).any() or not np.max(a)>0:
             raise ValueError('prior weights must be finite, nonnegative, aligned and have positive mass')
         a=a/a.max();return a/a.sum()
-    pi=weights(prior_weights,z['snps']);qw=weights(prior_mixture_weights,Wnames)
+    pi=weights(prior_weights,z['snps'])
+    qw=fam.init_weights if prior_mixture_weights is None else weights(pd.Series(mix_weights(fam),index=Wnames),Wnames)
+    null_index=Wnames.index('null') if 'null' in Wnames else None
     numeric=fit_ibss(X,Yc,Wlist,pi,qw,L=int(L),max_iter=int(max_iter),tol=float(tol),
         residual_mode=mode,initial_covariance=cb['check_E'],covariance_shrinkage=covariance_shrinkage,
-        covariance_floor=float(covariance_floor),residual_update_interval=int(residual_update_interval))
+        covariance_floor=float(covariance_floor),residual_update_interval=int(residual_update_interval),
+        weight_mode=mixture_weight_mode,weight_pseudocount=float(weight_pseudocount),null_index=null_index)
     alpha=numeric['alpha'];postmean=numeric['postmean']
     conditional_logbf_trace=numeric['conditional_logbf_trace'];convergence_trace=numeric['convergence_trace']
     converged=numeric['converged']
-    pip=1-np.prod(1-alpha,axis=0);effects_can=np.sum(alpha[:,:,None]*postmean,axis=0);effects=effects_can@Tinv
+    alpha_nonnull=alpha*(1-numeric['null_responsibility']) if null_index is not None else alpha
+    pip=1-np.prod(1-alpha_nonnull,axis=0);effects_can=np.sum(alpha[:,:,None]*postmean,axis=0);effects=effects_can@Tinv
     # LD matrices for credible-set purity. Constant, uninformative variants have
     # undefined empirical Pearson correlations; keep their identities, but treat
     # unknown (NaN) LD as zero; see ld_array.
@@ -9227,10 +9300,12 @@ def multitrait_bayes_finemap(genotypes,traits,*,G=None,E=None,heritability=None,
     for ell in range(int(L)):
         cs=credible_set_idx(alpha[ell],coverage);a=alpha[ell,cs];pur_r=R[np.ix_(cs,cs)];pur_r2=R2[np.ix_(cs,cs)];tri=np.triu_indices(len(cs),1);vr=np.abs(pur_r[tri]) if len(cs)>1 else np.array([1.]);vr2=pur_r2[tri] if len(cs)>1 else np.array([1.]);coverage_actual=float(a.sum());css.append(cs)
         purity={'cs_min_abs_r':float(np.nanmin(vr)),'cs_median_abs_r':float(np.nanmedian(vr)),'cs_min_r2':float(np.nanmin(vr2)),'cs_median_r2':float(np.nanmedian(vr2))}
+        nn=float(alpha_nonnull[ell].sum())
         diagnostics.append(dict(effect=ell+1,conditional_logbf=numeric['component_logbf'][ell],
-            cs_size=len(cs),coverage=coverage_actual,**purity,
+            cs_size=len(cs),coverage=coverage_actual,nonnull_mass=nn,**purity,
             evidence_pass=bool(numeric['component_logbf'][ell]>=cs_min_logbf),
-            purity_pass=bool(purity['cs_min_abs_r']>=cs_min_abs_r)))
+            purity_pass=bool(purity['cs_min_abs_r']>=cs_min_abs_r),
+            nonnull_pass=bool(nn>=min_nonnull_mass)))
         for j in cs:cs_rows.append({'effect':ell+1,'snp':z['snps'][j],'alpha':alpha[ell,j],'coverage':coverage_actual,'cs_size':len(cs),**purity})
     pipdf=pd.DataFrame({'snp':z['snps'],'pip':pip,'posterior_effect_l2':np.sqrt(np.sum(effects*effects,axis=1))}).sort_values('pip',ascending=False);coef=pd.DataFrame(effects,index=z['snps'],columns=z['traits']);adf=pd.DataFrame(alpha,index=[f'effect{i+1}' for i in range(int(L))],columns=z['snps']);csdf=pd.DataFrame(cs_rows)
     diag=pd.DataFrame(diagnostics);diag['global_null_pvalue']=np.nan;null_max=[]
@@ -9239,24 +9314,44 @@ def multitrait_bayes_finemap(genotypes,traits,*,G=None,E=None,heritability=None,
         for _ in range(int(null_permutations)):
             perm=multitrait_bayes_finemap(pd.DataFrame(X,columns=z['snps']),Y[rng.permutation(n)],
                 G=G,E=E,heritability=heritability,L=L,coverage=coverage,prior_scales=prior_scales,
-                prior_weights=pi,prior_mixture_weights=qw,max_iter=max_iter,tol=tol,
+                prior_weights=pi,prior_mixture_weights=pd.Series(qw,index=Wnames),max_iter=max_iter,tol=tol,
                 ld_r=pd.DataFrame(R,index=z['snps'],columns=z['snps']),
                 ld_r2=pd.DataFrame(R2,index=z['snps'],columns=z['snps']),
                 estimate_residual_scale=estimate_residual_scale,residual_covariance=mode,
                 covariance_shrinkage=covariance_shrinkage,covariance_floor=covariance_floor,
                 residual_update_interval=residual_update_interval,cs_min_logbf=cs_min_logbf,
-                cs_min_abs_r=cs_min_abs_r,null_permutations=0)
+                cs_min_abs_r=cs_min_abs_r,null_permutations=0,likelihood='complete',
+                factor_loadings=factor_loadings,factor_specific=factor_specific,prior_z=prior_z,
+                prior_families=families,null_component=null_component,mixture_weight_mode=mixture_weight_mode,
+                weight_pseudocount=weight_pseudocount,min_nonnull_mass=min_nonnull_mass,max_drop_fraction=1.0)
             d=perm['component_diagnostics'];v=d.loc[d.purity_pass,'conditional_logbf']
             null_max.append(float(v.max()) if len(v) else -np.inf)
         diag['global_null_pvalue']=[(1+np.count_nonzero(np.asarray(null_max)>=v))/(1+null_permutations)
                                    for v in diag.conditional_logbf]
-    diag['selected']=diag.evidence_pass & diag.purity_pass
+    diag['selected']=diag.evidence_pass & diag.purity_pass & diag.nonnull_pass
     if null_permutations:diag['selected'] &= diag.global_null_pvalue<=significance_level
     selected=diag.loc[diag.selected,'effect'].to_numpy();selected_sets=[css[i-1] for i in selected]
     Ecan=numeric['residual_covariance'];Einput=Tinv.T@Ecan@Tinv
     extra={k:numeric[k] for k in ('residual_covariance_trace','posterior_predictive_uncertainty',
         'expected_residual_crossproduct','covariance_target','covariance_pseudocount','objective_trace')}
-    return {'pip':pipdf,'alpha':adf,'credible_sets':csdf,'credible_set_indices':css,'coef':coef,'posterior_mean_canonical':effects_can,'canonical_basis':cb,'prior_covariances':dict(zip(Wnames,Wlist)),'prior_unit_policy':prior_unit_policy,'prior_mixture_weights':pd.Series(qw,index=Wnames),'prior_weights':pd.Series(pi,index=z['snps']),'ld_r':ld_r,'ld_r2':ld_r2,'conditional_logbf_trace':np.asarray(conditional_logbf_trace),'convergence_trace':convergence_trace,'trace_interpretation':'sum of conditional update log Bayes factors; not a variational ELBO','converged':converged,'n_iter':len(conditional_logbf_trace),'x_mean':z['x_mean'],'x_scale':z['x_scale'],'y_mean':z['y_mean'],'version':V3_1_NATIVE_FINEMAP_VERSION,
+    eff_names=[f'effect{i+1}' for i in range(int(L))]
+    resp_df=pd.DataFrame(numeric['responsibilities'],index=eff_names,columns=Wnames)
+    fac_extra={}
+    facs=sorted({f for f in fam.factor if f is not None})
+    if facs:
+        fac_extra['factor_posterior']=pd.DataFrame({f:resp_df.loc[:,[nm for nm,ff in zip(Wnames,fam.factor) if ff==f]].sum(1) for f in facs})
+        if factor_loadings is not None:
+            from .finemap_priors import loadings_frame
+            Lf=loadings_frame(factor_loadings,z['traits'])
+            sol=np.linalg.lstsq(Lf.to_numpy(float),effects.T,rcond=None)[0]
+            fac_extra['factor_effects']=pd.DataFrame(sol.T,index=z['snps'],columns=[str(c) for c in Lf.columns])
+    return {'pip':pipdf,'alpha':adf,'alpha_nonnull':pd.DataFrame(alpha_nonnull,index=eff_names,columns=z['snps']),
+        'credible_sets':csdf,'credible_set_indices':css,'coef':coef,'posterior_mean_canonical':effects_can,'canonical_basis':cb,
+        'prior_covariances':dict(zip(Wnames,Wlist)),'prior_covariances_trait_units':dict(zip(Wnames,W_trait)),
+        'prior_unit_policy':prior_unit_policy,'prior_mixture_weights':pd.Series(numeric['mixture_weights'],index=Wnames),
+        'prior_initial_weights':pd.Series(qw,index=Wnames),'prior_responsibilities':resp_df.sum(0),
+        'prior_responsibilities_by_effect':resp_df,'prior_family':fam.metadata,'likelihood':'complete',**fac_extra,
+        'prior_weights':pd.Series(pi,index=z['snps']),'ld_r':ld_r,'ld_r2':ld_r2,'conditional_logbf_trace':np.asarray(conditional_logbf_trace),'convergence_trace':convergence_trace,'trace_interpretation':'sum of conditional update log Bayes factors; not a variational ELBO','converged':converged,'n_iter':len(conditional_logbf_trace),'x_mean':z['x_mean'],'x_scale':z['x_scale'],'y_mean':z['y_mean'],'version':V3_1_NATIVE_FINEMAP_VERSION,
         'residual_covariance_mode':mode,'residual_covariance_canonical':Ecan,
         'residual_covariance':pd.DataFrame(Einput,index=z['traits'],columns=z['traits']),
         'component_diagnostics':diag,'selected_credible_sets':csdf.loc[csdf.effect.isin(selected)].copy(),
@@ -9291,7 +9386,7 @@ def run_mvsusie_finemap(genotypes,traits,**kwargs):
         Computed result from ``multitrait_bayes_finemap(genotypes, traits, **keep)``; see the summary and the called implementation for its labeled/numerical representation.
     """
     # Translate historical wrapper-only arguments conservatively.
-    keep={k:v for k,v in kwargs.items() if k in {'G','E','heritability','prior_weights','L','coverage','prior_scales','prior_mixture_weights','max_iter','tol','ld_r','ld_r2','ld_clusters','random_state','estimate_residual_scale','return_effects','residual_covariance','covariance_shrinkage','covariance_floor','residual_update_interval','cs_min_logbf','cs_min_abs_r','null_permutations','significance_level'}}
+    keep={k:v for k,v in kwargs.items() if k in {'G','E','heritability','prior_weights','L','coverage','prior_scales','prior_mixture_weights','max_iter','tol','ld_r','ld_r2','ld_clusters','random_state','estimate_residual_scale','return_effects','residual_covariance','covariance_shrinkage','covariance_floor','residual_update_interval','cs_min_logbf','cs_min_abs_r','null_permutations','significance_level','likelihood','kinship','covariates','gls','n_calibration','factor_loadings','factor_specific','prior_z','prior_families','null_component','mixture_weight_mode','weight_pseudocount','min_nonnull_mass','max_drop_fraction','solver_tol'}}
     return multitrait_bayes_finemap(genotypes,traits,**keep)
 
 

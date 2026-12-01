@@ -20,7 +20,7 @@ def test_single_effect_matches_independent_observation_space_gaussian_oracle():
     fit = multitrait_bayes_finemap(
         X, Y, G=G, E=E, L=1, prior_scales=(.15,),
         prior_weights=[.2, .5, .3], estimate_residual_scale=False,
-        residual_covariance='provided', max_iter=8, tol=1e-9)
+        residual_covariance='provided', max_iter=8, tol=1e-9, mixture_weight_mode='fixed')
     T = fit['canonical_basis']['transform']
     Ecan = T.T @ E @ T
     # Project away the intercept: likelihood lives on n-1 independent rows.
@@ -48,7 +48,8 @@ def test_first_covariance_update_matches_dense_posterior_oracle():
     rng = np.random.default_rng(91)
     X = rng.normal(size=(25, 3))
     Y = rng.normal(size=(25, 2)) + X[:, [0]] @ [[1.2, -.6]]
-    fit = multitrait_bayes_finemap(X, Y, L=1, max_iter=1, covariance_shrinkage=3)
+    fit = multitrait_bayes_finemap(X, Y, L=1, max_iter=1, covariance_shrinkage=3,
+                                   mixture_weight_mode='fixed')
     T = fit['canonical_basis']['transform']
     P = null_space(np.ones((1, len(X))))
     Z = P.T @ ((X-X.mean(0))/X.std(0))
@@ -87,8 +88,10 @@ def test_finite_psd_normalized_and_monotone(t, sign, strength):
     fit = multitrait_bayes_finemap(X, Y, L=3, max_iter=80, tol=1e-6)
     assert np.isfinite(fit['coef']).all().all()
     assert_allclose(fit['alpha'].sum(axis=1), 1, atol=1e-12)
+    # With the null component, PIP uses the non-null inclusion mass alpha*(1-gamma_null).
     assert_allclose(fit['pip'].set_index('snp').reindex(fit['alpha'].columns).pip,
-                    1-np.prod(1-fit['alpha'].to_numpy(), axis=0), atol=1e-12)
+                    1-np.prod(1-fit['alpha_nonnull'].to_numpy(), axis=0), atol=1e-12)
+    assert (fit['alpha_nonnull'].to_numpy() <= fit['alpha'].to_numpy() + 1e-15).all()
     assert np.linalg.eigvalsh(fit['residual_covariance_trace']).min()>0
     objectives=np.array([v['regularized_elbo'] for v in fit['objective_trace']])
     assert np.diff(objectives).min(initial=0)>-1e-8
@@ -107,7 +110,7 @@ def test_order_scale_prior_and_complete_case_invariances():
     Y=pd.DataFrame(rng.normal(size=(100,2))+X.fillna(0).iloc[:,[5]].to_numpy() @ [[1.,-.5]])
     Y.iloc[4,0]=np.nan;Y.iloc[6,1]=np.nan
     w=pd.Series(np.arange(1,25),index=X.columns,dtype=float);w.iloc[3]=0
-    settings=dict(L=2,max_iter=80,tol=1e-7)
+    settings=dict(L=2,max_iter=80,tol=1e-7,likelihood='complete')
     a=multitrait_bayes_finemap(X,Y,prior_weights=w,**settings)
     order=rng.permutation(24)
     b=multitrait_bayes_finemap(X.iloc[:,order],Y,prior_weights=w*123.,**settings)

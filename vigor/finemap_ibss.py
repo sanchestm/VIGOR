@@ -68,17 +68,36 @@ def _single_effect(bhat, x2, factors, priors, logpi, logqw):
             weight = alpha[indices] * gamma[indices, k] * x2[indices]
             m = means[k, indices]
             second += weight.sum() * S + m.T @ (weight[:, None] * m)
-    return alpha, mean, _sym(second), evidence
+    return alpha, mean, _sym(second), evidence, alpha @ gamma, gamma
+
+
+def _mixture_m_step(resp, init, pseudocount):
+    """MAP mixture weights under Dirichlet(1 + pseudocount * Q * init); returns (w, log prior)."""
+    a1 = float(pseudocount) * len(init) * np.asarray(init, float)
+    w = resp + a1
+    w = w / w.sum()
+    logw = np.full(len(w), -np.inf)
+    np.log(w, out=logw, where=w > 0)
+    return w, float(np.sum(np.where(a1 > 0, a1 * logw, 0.0)))
 
 
 def fit_ibss(X, Y, priors, pi, qw, *, L, max_iter, tol, residual_mode,
              initial_covariance, covariance_shrinkage, covariance_floor,
-             residual_update_interval):
+             residual_update_interval, weight_mode='fixed', weight_pseudocount=1.0,
+             null_index=None):
     """Fit centered complete observations; return moments and objective diagnostics.
 
     The covariance penalty is k/2*(logdet(E)+tr(D inv(E))), with fixed
     diagonal D from the intercept-only model and k pseudo-observations.
     Covariance flooring is a constrained maximization in D-scaled units.
+
+    ``weight_mode='global'`` learns the prior mixture weights by EM after each
+    sweep (MAP under a Dirichlet prior centred on ``qw`` with
+    ``weight_pseudocount`` pseudo-effects per component); the KL terms are
+    re-evaluated at the new weights, so the reported objective (ELBO +
+    covariance penalty + weight log-prior) stays a monotone EM objective.
+    ``null_index`` marks the W=0 component; its per-effect responsibility is
+    returned so callers can report non-null inclusion mass.
     """
     n, p = X.shape
     t = Y.shape[1]
@@ -95,8 +114,14 @@ def fit_ibss(X, Y, priors, pi, qw, *, L, max_iter, tol, residual_mode,
         E = np.array(initial_covariance, float, copy=True)
     logpi = np.full(p, -np.inf)
     np.log(pi, out=logpi, where=pi > 0)
+    if weight_mode not in {'fixed', 'global'}:
+        raise ValueError("weight_mode must be 'fixed' or 'global'")
+    qw0 = np.asarray(qw, float)
     logqw = np.full(len(qw), -np.inf)
     np.log(qw, out=logqw, where=qw > 0)
+    resp = np.zeros((L, len(qw)))
+    null_resp = np.zeros((L, p))
+    weight_logprior = 0.
     alpha = np.tile(pi, (L, 1))
     means = np.zeros((L, p, t))
     mu = np.zeros((L, n, t))
@@ -119,8 +144,10 @@ def fit_ibss(X, Y, priors, pi, qw, *, L, max_iter, tol, residual_mode,
             residual = Y - other
             bhat = np.divide(X.T @ residual, x2[:, None],
                              out=np.zeros((p, t)), where=x2[:, None] > 1e-12)
-            alpha[ell], means[ell], second[ell], evidence = _single_effect(
+            alpha[ell], means[ell], second[ell], evidence, resp[ell], gamma = _single_effect(
                 bhat, x2, factors, priors, logpi, logqw)
+            if null_index is not None:
+                null_resp[ell] = gamma[:, null_index]
             mu[ell] = X @ (alpha[ell, :, None] * means[ell])
             fitted = other + mu[ell]
             # log q/prior = log likelihood ratio - log integrated BF.
@@ -136,12 +163,21 @@ def fit_ibss(X, Y, priors, pi, qw, *, L, max_iter, tol, residual_mode,
             E = _floor_covariance((crossproduct + k * target) / (df + k),
                                   target_diag, covariance_floor)
             factors = _gaussian_factors(x2, E, priors)
+        if weight_mode == 'global':
+            # M-step for the mixture weights. KL_l depends on the weights only
+            # through -sum_q resp_lq log w_q, so it is shifted exactly.
+            new_w, weight_logprior = _mixture_m_step(resp.sum(0), qw0, weight_pseudocount)
+            new_log = np.full(len(new_w), -np.inf)
+            np.log(new_w, out=new_log, where=new_w > 0)
+            live = np.isfinite(new_log) & np.isfinite(logqw)
+            kl -= (resp[:, live] * (new_log[live] - logqw[live])[None, :]).sum(1)
+            logqw = new_log
         invE = np.linalg.solve(E, np.eye(t))
         logdet = np.linalg.slogdet(E)[1]
         elbo = -.5 * (df * (t * np.log(2 * np.pi) + logdet)
                      + np.trace(invE @ crossproduct)) - kl.sum()
         penalty = -.5 * k * (logdet + np.trace(invE @ target)) if residual_mode == 'fit' else 0.
-        objective = float(elbo + penalty)
+        objective = float(elbo + penalty + weight_logprior)
         effect = np.sum(alpha[:, :, None] * means, axis=0)
         rel = lambda a, b: float(np.linalg.norm(a-b) / max(np.linalg.norm(a), 1e-12))
         changes = dict(alpha_delta=float(np.max(np.abs(alpha - old_alpha))),
@@ -155,6 +191,7 @@ def fit_ibss(X, Y, priors, pi, qw, *, L, max_iter, tol, residual_mode,
         convergence_trace.append(changes)
         conditional_trace.append(conditional_sum)
         objective_trace.append(dict(elbo=float(elbo), covariance_penalty=float(penalty),
+                                    weight_log_prior=float(weight_logprior),
                                     regularized_elbo=objective, kl=float(kl.sum())))
         covariance_trace.append(E.copy())
         check = [v for key, v in changes.items() if key != 'conditional_logbf_relative_delta']
@@ -168,7 +205,9 @@ def fit_ibss(X, Y, priors, pi, qw, *, L, max_iter, tol, residual_mode,
         bhat = np.divide(X.T @ (Y-fitted+mu[ell]), x2[:, None],
                          out=np.zeros((p, t)), where=x2[:, None] > 1e-12)
         component_logbf.append(_single_effect(bhat, x2, factors, priors, logpi, logqw)[3])
+    final_w = np.exp(logqw)
     return dict(alpha=alpha, postmean=means, fitted=fitted, residual_covariance=E,
+                mixture_weights=final_w / final_w.sum(), responsibilities=resp, null_responsibility=null_resp,
                 residual_covariance_trace=np.asarray(covariance_trace),
                 posterior_predictive_uncertainty=uncertainty,
                 expected_residual_crossproduct=crossproduct,
