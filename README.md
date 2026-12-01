@@ -251,8 +251,11 @@ fm.metadata['gene_scores'], fm.metadata['pcsf_inputs']['variant_nodes']
   - `kinship` (LOCO GRM) and `covariates` enter the Bayesian GLS likelihood.
   - HDBSCAN LD groups set an equal-group prior and give `bayes_group_pip`.
   - `haplotype_graph` adds radix-DAG haplotype nodes as joint candidates (`haplotype_pip`).
-  - The auxiliary rankers (ridge, elastic net, sparse group, LightGBM) use a Gaussian
-    conditional-mean fill of missing phenotype cells (`auxiliary_missing='impute'`).
+  - The auxiliary rankers (ridge, elastic net, sparse group, LightGBM) use observed-data
+    versions (`vigor.finemap_rankers`) whenever a cell is missing or kinship/covariates are
+    given (`auxiliary_likelihood='auto'`). They fit the same GLS loss on observed cells, so
+    no phenotype is imputed. With kinship they use the fast LOCO-BLUP 'approx' operator.
+    LightGBM is fitted per trait on the animals that observe it.
   - The result reports `n_used`/`n_complete`, and the wrapper reports `n_used_samples`.
 - **Residual covariance (complete case).** The full trait residual covariance is estimated with
   light shrinkage toward the null diagonal (`residual_covariance='fit'`).

@@ -9937,7 +9937,7 @@ def ld_group_shap_summary(oof_shap, ld_clusters, feature_names):
     S=np.asarray(oof_shap,float);names=list(map(str,feature_names));cl=ld_clusters.copy();cl.index=cl.index.astype(str);lab=cl.reindex(names).ld_group.fillna(pd.Series([f'singleton_{i}' for i in range(len(names))],index=names)).astype(str)
     rows=[];variant_score=pd.Series(index=names,dtype=float)
     for g in pd.unique(lab):
-        ix=np.flatnonzero(lab.to_numpy()==g);C=np.nansum(S[:,ix,:],axis=1);imp=float(np.nanmean(np.abs(C)));rows.append({'ld_group':g,'n_variants':int(len(ix)),'mean_abs_group_oof_shap':imp});variant_score.iloc[ix]=imp
+        ix=np.flatnonzero(lab.to_numpy()==g);Sg=S[:,ix,:];C=np.where(np.isnan(Sg).all(axis=1),np.nan,np.nansum(Sg,axis=1));imp=float(np.nanmean(np.abs(C))) if np.isfinite(C).any() else 0.;rows.append({'ld_group':g,'n_variants':int(len(ix)),'mean_abs_group_oof_shap':imp});variant_score.iloc[ix]=imp
     return pd.DataFrame(rows).sort_values('mean_abs_group_oof_shap',ascending=False),variant_score
 
 
@@ -10083,6 +10083,16 @@ def _predict_finemap_model(fit, X):
         match the response or operator to which it is applied; the selected fitting routine
         determines missing-value support.
     """
+    if isinstance(fit,dict) and 'models' in fit and fit.get('likelihood')=='observed':
+        # observed_lightgbm_finemap: per-trait models keyed by trait name (adjusted-target units);
+        # skipped traits predict NaN.
+        models=fit['models'];tn=list(fit['adjusted_target'].columns)
+        xm=np.asarray(fit['x_mean'],float);xs=np.asarray(fit['x_scale'],float);xs=np.where(xs>1e-12,xs,1.)
+        def f_obs(A):
+            """Per-trait predictions (n, t) in the fit's trait order."""
+            A=np.asarray(A,float);Xs=(np.where(np.isfinite(A),A,xm[None,:])-xm[None,:])/xs[None,:]
+            return np.column_stack([models[k].predict(Xs) if k in models else np.full(len(Xs),np.nan) for k in tn])
+        return f_obs
     if isinstance(fit,dict) and 'models' in fit and 'canonical_basis' in fit:
         # lightgbm_multitrait_finemap: average full-data trait models, then back-transform.
         models=fit['models'];cb=fit.get('canonical_basis');q=np.asarray(fit.get('canonical_trait_weights',np.ones(len(models))),float)
@@ -10191,16 +10201,20 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
                     pcsf_link_cost=0.05,pcsf_additional_links=None,pcsf_node_level='locus',
                     pcsf_locus_prior=0.5,covariance_fit=None,kinship=None,covariates=None,
                     factor_loadings=None,factor_specific=None,prior_z=None,haplotype_graph=None,
-                    haplotype_prior_mass=.5,auxiliary_missing='impute'):
+                    haplotype_prior_mass=.5,auxiliary_likelihood='auto'):
     """Final native fine mapper including LD-group sparse ElasticNet.
 
     Default behaviour uses every available ingredient and every phenotyped animal:
 
     - **All animals, all traits.** The Bayesian fit uses the observed-data likelihood
       whenever any phenotype cell is missing (no complete-case deletion). The auxiliary
-      rankers (ridge, elastic net, sparse group, LightGBM) get the Gaussian
-      conditional-mean fill of :func:`vigor.finemap_observed.conditional_impute_traits`
-      (``auxiliary_missing='impute'``; ``'complete'`` restores complete-case).
+      rankers (ridge, elastic net, sparse group, LightGBM) use the observed-data
+      versions in :mod:`vigor.finemap_rankers`: the same GLS loss on observed cells
+      (covariates and, with ``kinship``, the fast LOCO-BLUP 'approx' operator), no
+      phenotype imputation; LightGBM is fitted per trait on the animals observing it.
+      ``auxiliary_likelihood='auto'`` picks these whenever a cell is missing or
+      kinship/covariates are given, else the complete-case rankers; ``'observed'`` or
+      ``'complete'`` force one.
     - **Covariance, genetic factors.** ``covariance_fit`` (a ``genetic_varcov_PSD`` fit or a
       ``decompose_GE`` result) supplies G, E, the stored FA/SFA loadings (original order
       and sign) and Psi unless given explicitly (``G``, ``E``, ``factor_loadings``,
@@ -10389,7 +10403,7 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
     """
     if noe is None and isinstance(coding,pd.DataFrame) and any(str(c).startswith('NOE_') for c in coding.columns):noe=coding
     X=genotypes.copy() if isinstance(genotypes,pd.DataFrame) else pd.DataFrame(genotypes);Y=traits.copy() if isinstance(traits,pd.DataFrame) else pd.DataFrame(traits);ldz=_resolve_finemap_ld(X,ld=ld,ld_r=ld_r,ld_r2=ld_r2);clusters=(cluster_variant_ld(ldz['r2'],threshold=ld_threshold,use_hdbscan=hdbscan) if ld_clusters is None else ld_clusters.copy());evidence=evidence_prior_weights(X.columns,coding=coding,eqtl=eqtl,xqtl=xqtl,phewas=phewas,noe=noe,alphagenome=alphagenome,weights=evidence_weights) if use_evidence_priors else None;ranks=pd.DataFrame(index=X.columns.map(_normalize_snp_id));fits={};errors={}
-    if auxiliary_missing not in {'impute','complete'}:raise ValueError("auxiliary_missing must be 'impute' or 'complete'")
+    if auxiliary_likelihood not in {'auto','observed','complete'}:raise ValueError("auxiliary_likelihood must be 'auto', 'observed' or 'complete'")
     if not 0<=float(haplotype_prior_mass)<1:raise ValueError('haplotype_prior_mass must lie in [0,1)')
     resolved=None
     if covariance_fit is not None:
@@ -10405,12 +10419,22 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
         E=trait_matrix(E,Y.columns,'E') if E is not None else None
     n_used=int(Y.notna().any(axis=1).sum());n_complete=int(Y.notna().all(axis=1).sum())
     aux_methods={'ridge','elasticnet','sparse_group','lightgbm','lightgbm_sparse'}&set(methods)
-    if auxiliary_missing=='impute' and n_complete<n_used and aux_methods:
-        from .finemap_observed import conditional_impute_traits
-        dense=lambda M:M is not None and not isinstance(M,dict) and np.ndim(M)==2
-        Y_aux=conditional_impute_traits(Y,G if dense(G) and dense(E) else None,E if dense(G) and dense(E) else None)
-    else:
-        Y_aux=Y
+    aux_observed=(auxiliary_likelihood=='observed' or (auxiliary_likelihood=='auto' and
+                  (n_complete<n_used or kinship is not None or covariates is not None)))
+    if aux_observed:
+        # Observed-data rankers: GLS loss on observed cells, no imputation. Always the fast
+        # pattern operator ('approx' with kinship); n_calibration/solver_tol follow bayes_kwargs.
+        from . import finemap_rankers as _fr
+        _dense=lambda M:M is not None and not isinstance(M,dict) and np.ndim(M)==2
+        _bk={} if bayes_kwargs is None else dict(bayes_kwargs)
+        aux_kw=dict(G=G if _dense(G) else None,E=E if _dense(E) else None,kinship=kinship,covariates=covariates,
+                    random_state=random_state,n_calibration=_bk.get('n_calibration',32),solver_tol=_bk.get('solver_tol',1e-8),
+                    solver_maxiter=_bk.get('solver_maxiter',1000))
+        if aux_methods:
+            # One shared setup (kinship null, BLUP, calibration) for every ranker; a failure is
+            # stored and re-raised by each ranker so it lands in errors[method].
+            try:aux_kw['setup']=_fr._ranker_setup(X,Y,**{k:aux_kw[k] for k in ('covariates','E','G','kinship','n_calibration','solver_tol','solver_maxiter')})
+            except Exception as exc:aux_kw['setup']=exc
     # Explicit positional GTF-derived priors; annotations are not independent
     # likelihood observations or calibrated causal-gene probabilities.
     gene_annotations=None;gene_scores=None;pcsf_inputs=None
@@ -10501,16 +10525,20 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
                     node_level=pcsf_node_level,locus_prior=pcsf_locus_prior)
     for key,fun,col in [('ridge',multitrait_ridge_finemap,'ridge_l2'),('elasticnet',multitrait_elasticnet_finemap,'elasticnet_l2')]:
         if key in methods:
-            try:z=fun(X,Y_aux,G=G,E=E,heritability=heritability,random_state=random_state,shap_mode=shap_mode,compute_shap=compute_linear_shap);fits[key]=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[key]=r[col];ranks[key+'_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
+            try:z=((_fr.observed_ridge_finemap if key=='ridge' else _fr.observed_elasticnet_finemap)(X,Y,shap_mode=shap_mode,compute_shap=compute_linear_shap,**aux_kw)
+                   if aux_observed else fun(X,Y,G=G,E=E,heritability=heritability,random_state=random_state,shap_mode=shap_mode,compute_shap=compute_linear_shap));fits[key]=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[key]=r[col];ranks[key+'_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
             except Exception as exc:errors[key]=str(exc)
     if 'sparse_group' in methods:
         try:
-            sk={} if sparse_group_kwargs is None else dict(sparse_group_kwargs);z=multitrait_sparse_group_elasticnet_finemap(X,Y_aux,G=G,E=E,heritability=heritability,ld_clusters=clusters,ld_r2=ldz['r2'],random_state=random_state,compute_shap=compute_linear_shap,shap_mode=shap_mode,**sk);fits['sparse_group']=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks['sparse_group']=r.sparse_group_l2;ranks['sparse_group_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
+            sk={} if sparse_group_kwargs is None else dict(sparse_group_kwargs)
+            z=(_fr.observed_sparse_group_finemap(X,Y,**{**aux_kw,'ld_groups':clusters,'compute_shap':compute_linear_shap,'shap_mode':shap_mode,**sk}) if aux_observed
+               else multitrait_sparse_group_elasticnet_finemap(X,Y,G=G,E=E,heritability=heritability,ld_clusters=clusters,ld_r2=ldz['r2'],random_state=random_state,compute_shap=compute_linear_shap,shap_mode=shap_mode,**sk));fits['sparse_group']=z;r=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks['sparse_group']=r.sparse_group_l2;ranks['sparse_group_shap']=r.mean_abs_shap if 'mean_abs_shap' in r else np.nan
         except Exception as exc:errors['sparse_group']=str(exc)
     for _key,_topk in [('lightgbm',None),('lightgbm_sparse',lightgbm_sparse_top_k)]:
         if _key in methods:
             try:
-                z=lightgbm_multitrait_finemap(X,Y_aux,G=G,E=E,heritability=heritability,random_state=random_state,model_kwargs=lightgbm_kwargs,covariance_mode='canonical',sparse_top_k=_topk);fits[_key]=z
+                z=(_fr.observed_lightgbm_finemap(X,Y,model_kwargs=lightgbm_kwargs,sparse_top_k=_topk,**aux_kw) if aux_observed
+                   else lightgbm_multitrait_finemap(X,Y,G=G,E=E,heritability=heritability,random_state=random_state,model_kwargs=lightgbm_kwargs,covariance_mode='canonical',sparse_top_k=_topk));fits[_key]=z
                 rr=z['ranking'].assign(snp=lambda d:d.snp.map(_normalize_snp_id)).set_index('snp');ranks[_key+'_shap']=rr.mean_abs_oof_shap
                 if 'selection_frequency' in rr:ranks[_key+'_selection_frequency']=rr.selection_frequency
                 gt,vs=ld_group_shap_summary(z['oof_shap'],clusters,z['ranking'].snp.tolist() if False else X.columns.astype(str).tolist());z['ld_group_shap']=gt;ranks[_key+'_ld_group_shap']=vs.reindex(X.columns.astype(str)).to_numpy()
@@ -10520,8 +10548,7 @@ def fine_map_region(genotypes,traits,*,G=None,E=None,heritability=None,methods=(
         ev=evidence['evidence_score'].rank(pct=True).reindex(ranks.index).fillna(0.);ranks=ranks.join(evidence['components'],how='left').join(evidence['prior_weights'].rename('evidence_prior'),how='left');ranks['consensus_score']=.85*stat+.15*ev
     else:ranks['consensus_score']=stat
     return {'ranking':ranks.sort_values('consensus_score',ascending=False),'fits':fits,'evidence':evidence,'ld':ldz,'ld_source':ldz.get('source','unknown'),'ld_signed_r_available':bool(ldz.get('signed_r_available',True)),'ld_clusters':clusters,'ld_cluster_summary':summarize_ld_clusters(clusters,ldz['r2']),'errors':errors,'version':V3_1_NATIVE_FINEMAP_VERSION,'gene_annotations':gene_annotations,'gene_scores':gene_scores,'gtf_assembly_unverified':(gene_annotations is not None and not bool(gene_annotations.assembly_verified.iloc[0])),'ld_group_prior_mode':ld_group_prior_mode,'pcsf_inputs':pcsf_inputs,
-            'n_used':n_used,'n_complete':n_complete,'auxiliary_missing':auxiliary_missing,
-            'auxiliary_imputed_cells':int(Y.isna().to_numpy().sum()-Y_aux.isna().to_numpy().sum()),
+            'n_used':n_used,'n_complete':n_complete,'auxiliary_likelihood':'observed' if aux_observed else 'complete',
             'covariance_source':None if resolved is None else resolved['source'],
             'bayes_likelihood':fits.get('bayes',{}).get('likelihood') if 'bayes' in fits else None}
 

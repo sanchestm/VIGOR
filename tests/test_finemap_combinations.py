@@ -3,8 +3,8 @@
 Grid: missingness (none / random cells / overlapping projects with no complete animal)
 x kinship (none / exact GLS / approx GLS) x genetic factors (none / DataFrame / array /
 from a covariance fit) x LD-group prior (equal_group default / none). Separate tests cover
-auxiliary methods under missingness, real covariance-fit objects, the trait-subset wrapper,
-the haplotype graph and the imputation helper.
+the observed-data auxiliary rankers (no imputation), real covariance-fit objects, the
+trait-subset wrapper and the haplotype graph.
 """
 import itertools
 
@@ -14,7 +14,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 import vigor
-from vigor.finemap_observed import conditional_impute_traits
+from vigor import finemap_rankers as fr
 from vigor.finemap_priors import resolve_covariance_fit
 from vigor.multivariate import fine_map_region
 
@@ -108,19 +108,110 @@ def test_fine_map_region_combinations_use_all_data(missing, kin, factors, group)
     assert CAUSAL in list(out["ranking"].sort_values("bayes_pip", ascending=False).index[:3])
 
 
-@pytest.mark.parametrize("aux", ["impute", "complete"])
+@pytest.mark.parametrize("aux", ["auto", "complete"])
 def test_auxiliary_methods_under_projects_missingness(aux):
     X, Y, _ = _cohort("projects")
-    out = fine_map_region(X, Y, G=G_TRUE, E=E_TRUE, methods=("bayes", "ridge", "elasticnet"), L=2,
+    out = fine_map_region(X, Y, G=G_TRUE, E=E_TRUE, methods=("bayes", "ridge", "elasticnet", "sparse_group"), L=2,
                           use_evidence_priors=False, hdbscan=False, compute_linear_shap=False,
-                          auxiliary_missing=aux, bayes_kwargs={"max_iter": 30, "tol": 1e-4})
+                          auxiliary_likelihood=aux, bayes_kwargs={"max_iter": 30, "tol": 1e-4})
     assert out["fits"]["bayes"]["likelihood"] == "observed"
-    if aux == "impute":
-        assert out["auxiliary_imputed_cells"] == int(Y.isna().to_numpy().sum())
-        assert {"ridge", "elasticnet"} <= set(out["fits"]) and not out["errors"]
+    if aux == "auto":
+        assert out["auxiliary_likelihood"] == "observed" and not out["errors"]
+        for key, col in [("ridge", "ridge_l2"), ("elasticnet", "elasticnet_l2"), ("sparse_group", "sparse_group_l2")]:
+            fit = out["fits"][key]
+            assert fit["likelihood"] == "observed" and fit["n"] == len(Y)          # every animal, no imputation
+            assert (fit["n_used_per_trait"] == Y.notna().sum()).all()
+            assert CAUSAL in fit["ranking"].sort_values(col, ascending=False).snp.head(3).tolist()
     else:
         # No animal has every trait: complete-case rankers cannot run and say so.
-        assert {"ridge", "elasticnet"} <= set(out["errors"])
+        assert out["auxiliary_likelihood"] == "complete"
+        assert {"ridge", "elasticnet", "sparse_group"} <= set(out["errors"])
+
+
+def test_observed_rankers_with_kinship_and_covariates():
+    X, Y, K = _cohort("random", seed=2)
+    cov = pd.DataFrame({"sex": np.arange(len(Y)) % 2}, index=Y.index)
+    out = fine_map_region(X, Y, G=G_TRUE, E=E_TRUE, kinship=K, covariates=cov, methods=("ridge", "sparse_group"),
+                          use_evidence_priors=False, hdbscan=False, compute_linear_shap=False)
+    assert not out["errors"] and out["auxiliary_likelihood"] == "observed"
+    assert out["fits"]["ridge"]["precision"] == "approx"
+    assert out["fits"]["sparse_group"]["trait_basis"] == "G"
+    assert np.isfinite(out["ranking"]["ridge"]).all()
+
+
+def _dense_projector(su):
+    """Dense P on observed cells (cell order i*t+k) and the per-SNP cell designs D_j."""
+    n, t, q = su.n, su.t, su.C.shape[1]
+    O = np.isfinite(su.Yb)
+    cells = [(i, k) for i in range(n) for k in range(t) if O[i, k]]
+    m = len(cells)
+    Vinv = np.zeros((m, m))
+    pos = {c: a for a, c in enumerate(cells)}
+    for i in range(n):
+        o = np.flatnonzero(O[i])
+        ix = [pos[(i, k)] for k in o]
+        Vinv[np.ix_(ix, ix)] = np.linalg.inv(su.E[np.ix_(o, o)])
+    Cd = np.zeros((m, t * q))
+    for a, (i, k) in enumerate(cells):
+        Cd[a, k * q:(k + 1) * q] = su.C[i]
+    M = Cd.T @ Vinv @ Cd
+    P = Vinv - Vinv @ Cd @ np.linalg.pinv(M) @ Cd.T @ Vinv
+    D = np.zeros((su.p, m, t))
+    for a, (i, k) in enumerate(cells):
+        D[:, a, k] = su.Xs[i]
+    y = np.array([su.Yb[i, k] for i, k in cells])
+    return P, D, y, Cd, Vinv, M
+
+
+def test_observed_ranker_operator_matches_dense_gls_and_solvers_meet_optimality():
+    rng = np.random.default_rng(11)
+    n, p, t = 40, 6, 3
+    X = pd.DataFrame(rng.binomial(2, .4, size=(n, p)).astype(float), columns=[f"v{j}" for j in range(p)])
+    Y = pd.DataFrame(rng.normal(size=(n, t)) + np.outer(X["v2"] - X["v2"].mean(), [.7, .4, .0]), columns=["a", "b", "c"])
+    Y = Y.mask(rng.random((n, t)) < .3)
+    Y.iloc[Y.isna().all(axis=1).to_numpy(), 0] = .1
+    cov = rng.normal(size=(n, 1))
+    su = fr._ranker_setup(X, Y, covariates=cov, E=E_TRUE, G=None, kinship=None, n_calibration=0,
+                          solver_tol=1e-8, solver_maxiter=100)
+    P, D, y, Cd, Vinv, M = _dense_projector(su)
+    prob = fr._Problem(su.Xs, su.op, np.eye(t))
+    T = rng.normal(size=(p, t))
+    mu_cells = np.einsum("jat,jt->a", D, T)
+    assert_allclose(prob.hess(T), np.einsum("jat,ab,b->jt", D, P, mu_cells) / n, atol=1e-10)
+    assert_allclose(prob.b, np.einsum("jat,ab,b->jt", D, P, y) / n, atol=1e-10)
+    # GLS fixed effects (trait-major, covariate-minor) recovered by the operator.
+    U = su.op.fixed_effects(su.Yb)
+    assert_allclose(U.ravel(), np.linalg.pinv(M) @ Cd.T @ Vinv @ y, atol=1e-10)
+    # Ridge normal equations and group-lasso KKT conditions.
+    Tr, _ = fr._ridge_cg(prob, .05, None, tol=1e-12, maxiter=2000)
+    assert_allclose(prob.hess(Tr) + .05 * Tr, prob.b, atol=1e-9)
+    L = prob.lipschitz(0)
+    lv, lr = .6 * float(np.linalg.norm(prob.b, axis=1).max()), .01
+    Tl, _ = fr._fista(prob, L, [], lv, 0.0, lr, None, max_iter=20000, tol=1e-12)
+    grad = prob.hess(Tl) - prob.b + lr * Tl
+    norms = np.linalg.norm(Tl, axis=1)
+    assert (norms == 0).any() and (norms > 0).any()
+    for j in range(p):
+        if norms[j] > 0:
+            assert_allclose(grad[j] + lv * Tl[j] / norms[j], 0.0, atol=1e-6)
+        else:
+            assert np.linalg.norm(grad[j]) <= lv * (1 + 1e-6)
+    groups = [np.array([0, 1, 2]), np.array([3, 4, 5])]
+    Tg, _ = fr._fista(prob, L, groups, 0.0, 10 * lv, 0.0, None, max_iter=100)
+    assert not np.any(Tg)                     # above the group bound everything is zero
+    assert fr._alpha_max(prob, groups, .45, .35) == pytest.approx(
+        min(np.linalg.norm(prob.b, axis=1).max() / .45, max(np.linalg.norm(prob.b[g]) for g in groups) / .35))
+
+
+def test_observed_lightgbm_leaves_unobserved_cells_unexplained():
+    pytest.importorskip("lightgbm")
+    X, Y, _ = _cohort("projects", seed=4)
+    z = fr.observed_lightgbm_finemap(X, Y, E=E_TRUE, n_splits=3)
+    S = z["oof_shap"]
+    assert S.shape == (len(Y), X.shape[1], 3)
+    assert (np.isnan(S[:, 0, :]) == Y.isna().to_numpy()).all()
+    assert (z["n_used_per_trait"] == Y.notna().sum()).all() and not z["skipped_traits"]
+    assert CAUSAL in z["ranking"].snp.head(3).tolist()
 
 
 def test_real_decompose_ge_and_native_sparse_fa_fits_are_resolved():
@@ -181,17 +272,6 @@ def test_haplotype_graph_adds_joint_candidates():
         assert out["fits"]["bayes_haplotype"]["likelihood"] == "observed"
     else:
         assert "bayes_haplotype" not in out["fits"]
-
-
-def test_conditional_imputation_matches_gaussian_formula():
-    Y = pd.DataFrame({"a": [1.0, 2.0, np.nan, 0.5], "b": [0.5, np.nan, 1.0, 2.0]})
-    G, E = np.array([[.5, .2], [.2, .4]]), np.array([[.5, .1], [.1, .6]])
-    S = G + E
-    out = conditional_impute_traits(Y, G, E)
-    mu = Y.mean()
-    assert out.loc[1, "b"] == pytest.approx(mu["b"] + S[1, 0] / S[0, 0] * (2.0 - mu["a"]))
-    assert out.loc[2, "a"] == pytest.approx(mu["a"] + S[0, 1] / S[1, 1] * (1.0 - mu["b"]))
-    assert out.notna().all().all()
 
 
 def test_native_loadings_keep_stored_order_and_sign():

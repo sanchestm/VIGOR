@@ -33,7 +33,7 @@ from scipy.special import logsumexp
 
 from .finemap_priors import loadings_frame, trait_matrix
 
-__all__ = ["observed_bayes_finemap", "estimate_residual_covariance", "conditional_impute_traits"]
+__all__ = ["observed_bayes_finemap", "estimate_residual_covariance"]
 
 
 def _sym(a):
@@ -84,42 +84,6 @@ def estimate_residual_covariance(Y, covariates=None, *, floor=1e-6):
     return _sym((V * np.maximum(w, float(floor) * max(float(np.mean(np.diag(S))), 1e-300))) @ V.T)
 
 
-def conditional_impute_traits(Y, G=None, E=None):
-    """Gaussian conditional-mean fill of missing phenotype cells (auxiliary rankers only).
-
-    ``E[y_mis | y_obs] = mu_m + S_mo S_oo^-1 (y_obs - mu_o)`` per missingness
-    pattern, with ``S = G + E`` (phenotypic covariance of the null fit) or the
-    pairwise-complete phenotypic covariance. Animals with no observed trait stay
-    NaN. This lets the predictive rankers (ridge, elastic net, sparse group,
-    LightGBM) use every phenotyped animal; it is *not* used by the Bayesian
-    fine-mapper, whose observed-data likelihood needs no imputation, and imputed
-    cells are not independent measurements.
-    """
-    Yd = pd.DataFrame(Y).astype(float)
-    V = Yd.to_numpy()
-    mu = np.nanmean(V, axis=0)
-    if G is not None and E is not None:
-        S = np.asarray(G, float) + np.asarray(E, float)
-    else:
-        S = Yd.cov(min_periods=3).to_numpy()
-        S = np.where(np.isfinite(S), S, 0.0)
-    w, Q = np.linalg.eigh(_sym(S))
-    S = (Q * np.maximum(w, 1e-8 * max(float(np.mean(np.diag(S))), 1e-300))) @ Q.T
-    O = np.isfinite(V)
-    out = V.copy()
-    todo = O.any(axis=1) & ~O.all(axis=1)
-    if todo.any():
-        keys, inv = np.unique(O[todo], axis=0, return_inverse=True)
-        rows = np.flatnonzero(todo)
-        inv = np.asarray(inv).ravel()
-        for g, key in enumerate(keys):
-            r = rows[inv == g]
-            o, m = np.flatnonzero(key), np.flatnonzero(~key)
-            B = np.linalg.solve(S[np.ix_(o, o)], S[np.ix_(o, m)])
-            out[np.ix_(r, m)] = mu[m][None, :] + (V[np.ix_(r, o)] - mu[o][None, :]) @ B
-    return pd.DataFrame(out, index=Yd.index, columns=Yd.columns)
-
-
 class _PatternPrecision:
     """Exact GLS projector for independent rows with residual covariance E on observed cells."""
 
@@ -162,6 +126,16 @@ class _PatternPrecision:
         U = (self.Finv @ w).reshape(self.t, self.C.shape[1])
         out = V - self._vinv(np.where(self.O, self.C @ U.T, 0.0))
         return out * self.scale[None, :]
+
+    def fixed_effects(self, Z):
+        """GLS fixed-effect coefficients (t x q: intercept, covariates per trait) for cell residuals Z.
+
+        Same estimate that :meth:`apply` projects out, returned in the units of ``Z``
+        (``apply`` works on ``scale``-multiplied cells), so ``Z - C @ U.T`` is the residual.
+        """
+        V = self._vinv(np.where(self.O, Z, 0.0) * self.scale[None, :])
+        w = (self.C.T @ V).T.ravel()
+        return (self.Finv @ w).reshape(self.t, self.C.shape[1]) / self.scale[:, None]
 
     def hdiag(self, Xs):
         """H_jj = D_j' P D_j for every column of the standardized genotypes (p x t x t)."""
@@ -275,31 +249,15 @@ def _calibration_columns(sd, n_cal):
     return ok[np.unique(np.linspace(0, len(ok) - 1, k).round().astype(int))]
 
 
-def observed_bayes_finemap(genotypes, traits, family, *, prior_weights=None, mixture_weights=None, L=10,
-                           coverage=.95, max_iter=100, tol=1e-5, covariates=None, E=None, G=None, kinship=None,
-                           gls="approx", n_calibration=32, solver_tol=1e-8, solver_maxiter=1000,
-                           mixture_weight_mode="global", weight_pseudocount=1.0, ld_r=None, ld_r2=None,
-                           cs_min_logbf=np.log(10.), cs_min_abs_r=.5, min_nonnull_mass=.5,
-                           factor_loadings=None):
-    """Sum-of-single-effects fine mapping on the observed-data GLS likelihood.
+def _observed_setup(genotypes, traits, *, covariates=None, E=None, G=None, kinship=None, gls="approx",
+                    n_calibration=32, solver_tol=1e-8, solver_maxiter=1000, need_H=True):
+    """Shared observed-data setup: analysed rows, standardized genotypes, GLS operator, score (and H).
 
-    Uses every animal with at least one observed trait (no complete-case
-    deletion and no imputation of phenotypes). Without ``kinship`` rows are
-    independent with residual covariance ``E`` (estimated once by
-    :func:`estimate_residual_covariance` when not supplied); with
-    ``kinship`` (the LOCO GRM of the region's chromosome) ``G`` and ``E`` are
-    required and ``gls`` selects 'exact' or 'approx'. ``family`` is a
-    :class:`vigor.finemap_priors.PriorFamily` in trait units.
-
-    Returns
-    -------
-    dict
-        Same keys as :func:`vigor.multivariate.multitrait_bayes_finemap` plus
-        ``likelihood='observed'``, ``precision``, ``n_used_per_trait``,
-        ``alpha_nonnull``, ``prior_responsibilities``, factor outputs and, for
-        'approx', ``calibration``.
+    Rows are animals with at least one observed trait and finite covariates. Returns a
+    namespace with ``snps, tnames, rows, idx, Xs, mu, sd, sd_raw, Yr, C, op, s, H,
+    precision, calibration, E`` (E fixed at the null fit, or estimated once when unrelated).
     """
-    from .multivariate import credible_set_idx
+    from types import SimpleNamespace
     Xdf = genotypes if isinstance(genotypes, pd.DataFrame) else pd.DataFrame(np.asarray(genotypes, float))
     Ydf = traits if isinstance(traits, pd.DataFrame) else pd.DataFrame(np.asarray(traits, float))
     if Ydf.ndim == 1:
@@ -339,8 +297,6 @@ def observed_bayes_finemap(genotypes, traits, family, *, prior_weights=None, mix
         raise ValueError("every trait needs at least two observed animals")
     C = C_all[rows]
     idx = Ydf.index[rows]
-    if len(family.trait_names) != t:
-        raise ValueError("prior family traits do not match the phenotypes")
     calibration = None
     if kinship is None:
         Eu = estimate_residual_covariance(pd.DataFrame(Yr, columns=tnames),
@@ -348,7 +304,7 @@ def observed_bayes_finemap(genotypes, traits, family, *, prior_weights=None, mix
         op = _PatternPrecision(Yr, Eu, C)
         precision = "iid"
         s = Xs.T @ op.apply(op.y)
-        H = op.hdiag(Xs)
+        H = op.hdiag(Xs) if need_H else None
     else:
         if G is None or E is None:
             raise ValueError("kinship needs the genome-wide G and E of the null fit")
@@ -378,7 +334,10 @@ def observed_bayes_finemap(genotypes, traits, family, *, prior_weights=None, mix
         if gls == "exact":
             op = ex
             precision = "exact"
-            H, s = ex.hdiag_and_score(Xs)
+            if need_H:
+                H, s = ex.hdiag_and_score(Xs)
+            else:
+                H, s = None, Xs.T @ np.asarray(ex.null.dual, float)
         else:
             ystar = np.where(np.isfinite(Yr), Yr - ex.blup(), np.nan)
             op = _PatternPrecision(ystar, Eu, C)
@@ -402,7 +361,43 @@ def observed_bayes_finemap(genotypes, traits, family, *, prior_weights=None, mix
             # (C'P y = 0 makes the fixed-effect estimates coincide), so the score is the
             # exact D'P y. Only H and the cross-SNP products use the calibrated operator.
             s = Xs.T @ np.asarray(ex.null.dual, float)
-            H = op.hdiag(Xs)
+            H = op.hdiag(Xs) if need_H else None
+    return SimpleNamespace(snps=snps, tnames=tnames, rows=rows, idx=idx, Xs=Xs, mu=mu, sd=sd, sd_raw=sd_raw,
+                           Yr=Yr, C=C, op=op, s=s, H=H, precision=precision, calibration=calibration, E=Eu,
+                           n=n, p=p, t=t)
+
+
+def observed_bayes_finemap(genotypes, traits, family, *, prior_weights=None, mixture_weights=None, L=10,
+                           coverage=.95, max_iter=100, tol=1e-5, covariates=None, E=None, G=None, kinship=None,
+                           gls="approx", n_calibration=32, solver_tol=1e-8, solver_maxiter=1000,
+                           mixture_weight_mode="global", weight_pseudocount=1.0, ld_r=None, ld_r2=None,
+                           cs_min_logbf=np.log(10.), cs_min_abs_r=.5, min_nonnull_mass=.5,
+                           factor_loadings=None):
+    """Sum-of-single-effects fine mapping on the observed-data GLS likelihood.
+
+    Uses every animal with at least one observed trait (no complete-case
+    deletion and no imputation of phenotypes). Without ``kinship`` rows are
+    independent with residual covariance ``E`` (estimated once by
+    :func:`estimate_residual_covariance` when not supplied); with
+    ``kinship`` (the LOCO GRM of the region's chromosome) ``G`` and ``E`` are
+    required and ``gls`` selects 'exact' or 'approx'. ``family`` is a
+    :class:`vigor.finemap_priors.PriorFamily` in trait units.
+
+    Returns
+    -------
+    dict
+        Same keys as :func:`vigor.multivariate.multitrait_bayes_finemap` plus
+        ``likelihood='observed'``, ``precision``, ``n_used_per_trait``,
+        ``alpha_nonnull``, ``prior_responsibilities``, factor outputs and, for
+        'approx', ``calibration``.
+    """
+    from .multivariate import credible_set_idx
+    su = _observed_setup(genotypes, traits, covariates=covariates, E=E, G=G, kinship=kinship, gls=gls,
+                         n_calibration=n_calibration, solver_tol=solver_tol, solver_maxiter=solver_maxiter)
+    snps, tnames, rows, Xs, mu, sd, sd_raw, Yr = su.snps, su.tnames, su.rows, su.Xs, su.mu, su.sd, su.sd_raw, su.Yr
+    n, p, t, op, s, H, precision, calibration, Eu = su.n, su.p, su.t, su.op, su.s, su.H, su.precision, su.calibration, su.E
+    if len(family.trait_names) != t:
+        raise ValueError("prior family traits do not match the phenotypes")
     Wlist = family.covariances
     Q = len(Wlist)
     qw = np.asarray(family.init_weights if mixture_weights is None else mixture_weights, float)
