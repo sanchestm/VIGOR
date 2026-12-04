@@ -294,8 +294,14 @@ def _ensure_grm_schema(store, chromosomes, sample_ids, *, chunks=(1,1024,1024), 
             _create_array(cg, f"complete_{comp}", shape=(c,), chunks=(c,), dtype=bool,
                 fill_value=False, dimension_names=("chromosome",))
             if pairwise:
-                for key, dt in (("weight_"+comp, np.float32), ("numerator_"+comp, dtype),
-                                ("pairwise_observed_counts_"+comp, np.float32)):
+                # No stored weight_<c>: it is the counts (gcta0) or counts - 1
+                # (npplink). gcta0 components share one observation mask, so they
+                # share one count matrix; npplink keeps one per component.
+                counts_key = ("pairwise_observed_counts" if method == "gcta0"
+                              else "pairwise_observed_counts_"+comp)
+                for key, dt in (("numerator_"+comp, dtype), (counts_key, np.float32)):
+                    if key in cg:
+                        continue
                     _create_array(cg, key, shape=(c,n,n), chunks=(1,c0,c1), dtype=dt,
                         fill_value=0, dimension_names=("chromosome","sample_i","sample_j"))
             else:
@@ -487,12 +493,17 @@ def build_grms(source, *, store, components=("additive","dominance"), by_chromos
                                               accum_dtype=accum_dtype,blas_threads=blas_threads,progress=False,
                                               maxmem=maxmem,memory_fraction=memory_fraction,method=method)
             cg["n_variants"][ci]=diag["n_variants_used"]
+            counts_written=set()
             for comp,(K,w) in out.items():
                 cg[comp][ci,:,:]=np.asarray(K,dtype=output_dtype)
                 if pairwise:
-                    cg[f"weight_{comp}"][ci,:,:] = w
+                    if f"weight_{comp}" in cg:  # legacy layout only
+                        cg[f"weight_{comp}"][ci,:,:] = w
                     cg[f"numerator_{comp}"][ci,:,:] = diag["numerators"][comp]
-                    cg[f"pairwise_observed_counts_{comp}"][ci,:,:] = diag["pairwise_observed_counts_by_component"][comp]
+                    key=_pairwise_counts_key(cg,comp)
+                    if key not in counts_written:
+                        cg[key][ci,:,:] = diag["pairwise_observed_counts_by_component"][comp]
+                        counts_written.add(key)
                 else:
                     cg[f"weight_{comp}"][ci] = float(w)
                 cg[f"complete_{comp}"][ci] = True
@@ -505,25 +516,32 @@ def build_grms(source, *, store, components=("additive","dominance"), by_chromos
             raise ValueError("no autosomal chromosomes remain for the All GRM")
         all_index = len(chroms)
         cg["n_variants"][all_index] = sum(int(cg["n_variants"][int(i)]) for i in auto)
+        all_counts_written=set()
         for comp in components:
             if not np.asarray(cg[f"complete_{comp}"][:], bool)[auto].all():
                 raise ValueError(f"incomplete autosomal {comp} GRM")
             op = ChromosomeStatisticsGRMOperator(cg, comp, auto, dtype=output_dtype,
                                                 row_chunk=max(1, int(grm_chunks[1])))
-            for start in range(0, len(ids), op.row_chunk):
-                stop = min(start+op.row_chunk, len(ids))
-                cg[comp][all_index,start:stop,:] = op.row_block(start, stop)
-                if pairwise:
-                    numerator = np.zeros((stop-start,len(ids)), dtype=np.float64)
-                    counts = np.zeros_like(numerator)
-                    for ci in auto:
-                        numerator += np.asarray(cg[f"numerator_{comp}"][int(ci),start:stop,:],float)
-                        counts += np.asarray(cg[f"pairwise_observed_counts_{comp}"][int(ci),start:stop,:],float)
-                    if np.any(counts > 2**24):
-                        raise ValueError("pairwise float32 counts support at most 2**24 variants")
-                    cg[f"numerator_{comp}"][all_index,start:stop,:] = numerator
-                    cg[f"pairwise_observed_counts_{comp}"][all_index,start:stop,:] = counts
+            counts_key = _pairwise_counts_key(cg, comp) if pairwise else None
+            write_counts = pairwise and counts_key not in all_counts_written
+            for start in range(0, len(ids), op._band):
+                stop = min(start+op._band, len(ids))
+                if not pairwise:
+                    cg[comp][all_index,start:stop,:] = op.row_block(start, stop)
+                    continue
+                # One read of each raw statistic per band feeds the stored sums
+                # and the kernel (previously every band was read twice).
+                numerator, counts = op.statistics_block(start, stop)
+                if np.any(counts > 2**24):
+                    raise ValueError("pairwise float32 counts support at most 2**24 variants")
+                cg[f"numerator_{comp}"][all_index,start:stop,:] = numerator
+                if write_counts:
+                    cg[counts_key][all_index,start:stop,:] = counts
+                if f"weight_{comp}" in cg:  # legacy layout only
                     cg[f"weight_{comp}"][all_index,start:stop,:] = np.maximum(counts-1,0) if method=="npplink" else counts
+                cg[comp][all_index,start:stop,:] = op._kernel(numerator, counts)  # normalizes in place
+            if write_counts:
+                all_counts_written.add(counts_key)
             if not pairwise:
                 cg[f"weight_{comp}"][all_index] = op.den
             cg[f"complete_{comp}"][all_index] = True
@@ -794,68 +812,163 @@ class WeightedChromosomeGRMOperator:
 
 
 
-class ChromosomeStatisticsGRMOperator:
-    """Read exact chromosome sums from the shared GRM dataset schema.
+def _pairwise_counts_key(group, component):
+    """Name of the pair-count array for a pairwise component.
 
-    Parameters are a chromosome Zarr group, a component, selected chromosome
-    indices, an output floating dtype and a positive row chunk. Global methods
-    aggregate weighted kernels; pairwise methods aggregate raw numerators and
-    counts before applying n or n-1 once. Construction uses O(c+n) metadata;
-    each row block uses O(row_chunk*n) scratch and O(c*row_chunk*n) I/O.
+    Stores keep one count matrix per component (``pairwise_observed_counts_<c>``)
+    unless the components share an observation mask (gcta0), in which case a
+    single ``pairwise_observed_counts`` matrix serves all of them. Legacy stores
+    that hold both resolve to the per-component array.
     """
-    def __init__(self, group, component, indices, *, dtype=np.float32, row_chunk=1024):
+    for key in ("pairwise_observed_counts_" + component, "pairwise_observed_counts"):
+        if key in group:
+            return key
+    raise ValueError(f"pairwise GRM store has no pair-count matrix for {component!r}")
+
+
+def _orthogonal(arr, ci, rows, cols):
+    """Read ``arr[ci, rows, cols]``; integer row/column arrays select orthogonally.
+
+    Zarr's orthogonal selection reads each needed chunk once, however many of
+    its rows are requested, instead of once per requested row.
+    """
+    if isinstance(rows, slice) and isinstance(cols, slice):
+        return np.asarray(arr[int(ci), rows, cols])
+    getter = getattr(arr, "get_orthogonal_selection", None)
+    if getter is not None:
+        return np.asarray(getter((int(ci), rows, cols)))
+    return np.asarray(arr[int(ci)])[np.ix_(np.atleast_1d(np.arange(arr.shape[1])[rows]),
+                                           np.atleast_1d(np.arange(arr.shape[2])[cols]))]
+
+
+def _as_slice(index):
+    """A contiguous sorted unique index array as a slice (faster contiguous reads)."""
+    if len(index) and index[-1] - index[0] + 1 == len(index):
+        return slice(int(index[0]), int(index[-1]) + 1)
+    return index
+
+
+class ChromosomeStatisticsGRMOperator:
+    """Read chromosome sums from the shared GRM dataset schema.
+
+    Parameters are a chromosome Zarr group, a component, chromosome indices to
+    add, optional indices to subtract, an output floating dtype and a positive
+    row chunk. Global methods aggregate weighted kernels; pairwise methods
+    aggregate raw numerators and counts before applying n or n-1 once.
+
+    ``subtract`` gives fast leave-one-chromosome-out kernels as All minus the
+    left-out chromosome: 2 (global) or 4 (pairwise) matrix reads instead of one
+    or two per remaining chromosome. Counts subtract exactly; numerators and
+    weighted kernels agree with the explicit sum to float32 storage rounding.
+
+    Array handles are resolved once. Row work is done in bands rounded up to
+    the stored chunk height, so no chunk is decompressed more than once per
+    band; ``diag`` reads only diagonal tiles and ``submatrix`` reads each
+    needed chunk once. Construction uses O(c+n) metadata; each band uses
+    O(band*n) scratch.
+    """
+    def __init__(self, group, component, indices, *, dtype=np.float32, row_chunk=1024,
+                 subtract=()):
         from .grm_methods import validate_grm_method
         self.group = group
         self.method, _ = validate_grm_method(group.attrs.get("grm_method", "vitezica"), (component,))
         self.component = component
         self.keep = np.asarray(indices, dtype=np.int64)
+        self.drop = np.asarray(subtract, dtype=np.int64)
+        self.terms = [(int(ci), 1.) for ci in self.keep] + [(int(ci), -1.) for ci in self.drop]
         self.dtype = np.dtype(dtype)
         self.row_chunk = int(row_chunk)
         if self.row_chunk < 1 or self.dtype not in (np.dtype("float32"), np.dtype("float64")):
             raise ValueError("row_chunk must be positive and dtype floating32/64")
-        n = int(group[component].shape[-1]); self.shape = (n, n)
+        self._K = group[component]
+        n = int(self._K.shape[-1]); self.shape = (n, n)
         if not len(self.keep):
             raise ValueError("no chromosomes remain for the requested GRM")
-        if self.method in {"npplink", "gcta0"}:
-            for key in ("numerator_"+component, "pairwise_observed_counts_"+component):
-                if key not in group or group[key].shape != group[component].shape:
+        self.pairwise = self.method in {"npplink", "gcta0"}
+        if self.pairwise:
+            counts_key = _pairwise_counts_key(group, component)
+            for key in ("numerator_"+component, counts_key):
+                if key not in group or group[key].shape != self._K.shape:
                     raise ValueError(f"pairwise GRM store requires aligned raw statistic {key}")
+            self._num = group["numerator_"+component]
+            self._cnt = group[counts_key]
+            ref = self._num
         else:
             weights = group["weight_"+component]
             if len(weights.shape) != 1:
                 raise ValueError("global GRM method requires one scalar weight per chromosome")
             self.weights = np.asarray(weights[:], dtype=np.float64)
-            if not np.isfinite(self.weights[self.keep]).all() or np.any(self.weights[self.keep] < 0):
+            used = np.concatenate([self.keep, self.drop])
+            if not np.isfinite(self.weights[used]).all() or np.any(self.weights[used] < 0):
                 raise ValueError("GRM weights must be finite and nonnegative")
-            self.den = float(self.weights[self.keep].sum())
+            self.den = float(sum(sign*self.weights[ci] for ci, sign in self.terms))
             if self.den <= 0:
                 raise ValueError("no positive chromosome GRM weight remains")
+            ref = self._K
+        try:  # zarr v3 reports the inner (read) chunk shape of sharded arrays
+            chunks = ref.chunks
+        except Exception:
+            chunks = None
+        self._chunk_rows = int(chunks[1]) if chunks is not None and len(chunks) == 3 else 1
+        cr = max(1, min(self._chunk_rows, n))
+        self._band = -(-max(self.row_chunk, 1) // cr) * cr
 
-    def row_block(self, start, stop):
-        """Return [start:stop, :] with exact chromosome normalization."""
+    def _statistics(self, rows, cols):
+        """Signed chromosome sums over ``[rows, cols]``.
+
+        Returns ``(numerator, counts)`` for pairwise methods (float64 numerator,
+        float32 counts: integers up to 2**24 are exact) and ``(weighted, None)``
+        for global methods.
+        """
+        num = None
+        cnt = None
+        for ci, sign in self.terms:
+            ufunc = np.add if sign > 0 else np.subtract
+            if self.pairwise:
+                block = _orthogonal(self._num, ci, rows, cols)
+                if num is None:
+                    num = np.zeros(block.shape, dtype=np.float64)
+                ufunc(num, block, out=num)  # casts on the fly; no float64 copy of block
+                block = _orthogonal(self._cnt, ci, rows, cols)
+                if cnt is None:
+                    cnt = np.zeros(block.shape, dtype=np.float32)
+                ufunc(cnt, block, out=cnt)
+            else:
+                block = _orthogonal(self._K, ci, rows, cols)
+                if num is None:
+                    num = np.zeros(block.shape, dtype=np.float64)
+                ufunc(num, np.multiply(block, self.weights[ci], dtype=np.float64), out=num)
+            del block
+        return num, cnt
+
+    def _kernel(self, num, cnt):
+        """Normalize summed statistics in place; returns the kernel in self.dtype."""
+        if self.pairwise:
+            if not np.isfinite(cnt).all() or np.any(cnt < 0):
+                raise ValueError("pair counts must be finite and nonnegative"
+                                 + (" (LOCO subtraction is inconsistent with the stored All)" if len(self.drop) else ""))
+            if self.method == "npplink":
+                np.subtract(cnt, 1, out=cnt)
+            valid = cnt > 0
+            np.divide(num, cnt, out=num, where=valid)
+            num[~valid] = np.nan
+        else:
+            num /= self.den
+        return num.astype(self.dtype, copy=False)
+
+    def statistics_block(self, start, stop):
+        """Raw summed ``(numerator, counts)`` (pairwise) or weighted sum (global) for rows [start:stop]."""
         start, stop = int(start), int(stop)
         if not 0 <= start <= stop <= self.shape[0]:
             raise ValueError("invalid row interval")
-        out = np.zeros((stop-start, self.shape[1]), dtype=np.float64)
-        if self.method in {"npplink", "gcta0"}:
-            counts = np.zeros_like(out)
-            for ci in self.keep:
-                out += np.asarray(self.group["numerator_"+self.component][int(ci), start:stop, :], dtype=np.float64)
-                counts += np.asarray(self.group["pairwise_observed_counts_"+self.component][int(ci), start:stop, :], dtype=np.float64)
-            if not np.isfinite(counts).all() or np.any(counts < 0):
-                raise ValueError("stored pairwise counts must be finite and nonnegative")
-            denominator = counts-1 if self.method == "npplink" else counts
-            valid = denominator > 0
-            np.divide(out, denominator, out=out, where=valid)
-            out[~valid] = np.nan
-        else:
-            for ci in self.keep:
-                out += self.weights[ci]*np.asarray(self.group[self.component][int(ci), start:stop, :], dtype=np.float64)
-            out /= self.den
-        return out.astype(self.dtype, copy=False)
+        return self._statistics(slice(start, stop), slice(None))
+
+    def row_block(self, start, stop):
+        """Return [start:stop, :] with chromosome-aggregate normalization."""
+        return self._kernel(*self.statistics_block(start, stop))
 
     def matmat(self, X):
-        """Apply bounded row blocks to one or multiple sample right-hand sides."""
+        """Apply chunk-aligned row bands to one or multiple sample right-hand sides."""
         X = np.asarray(X)
         one = X.ndim == 1
         if one:
@@ -863,27 +976,35 @@ class ChromosomeStatisticsGRMOperator:
         if X.ndim != 2 or X.shape[0] != self.shape[1]:
             raise ValueError("right-hand side does not match the GRM sample axis")
         out = np.empty((self.shape[0], X.shape[1]), dtype=np.result_type(self.dtype, X.dtype))
-        for start in range(0, self.shape[0], self.row_chunk):
-            stop = min(start+self.row_chunk, self.shape[0])
+        for start in range(0, self.shape[0], self._band):
+            stop = min(start+self._band, self.shape[0])
             out[start:stop] = self.row_block(start, stop) @ X
         return out[:, 0] if one else out
 
     def diag(self):
-        """Return the diagonal with bounded sample-row scratch."""
+        """Return the diagonal, reading only diagonal (band x band) tiles."""
         out = np.empty(self.shape[0], dtype=self.dtype)
-        for start in range(0, self.shape[0], self.row_chunk):
-            stop = min(start+self.row_chunk, self.shape[0])
-            block = self.row_block(start, stop)
-            out[start:stop] = block[np.arange(stop-start), np.arange(start, stop)]
+        for start in range(0, self.shape[0], self._band):
+            stop = min(start+self._band, self.shape[0])
+            tile = self._kernel(*self._statistics(slice(start, stop), slice(start, stop)))
+            out[start:stop] = np.diagonal(tile)
         return out
 
     def submatrix(self, rows):
-        """Return one selected sample square without materializing unrelated rows."""
+        """Return one selected sample square, reading each needed chunk once."""
         rows = np.asarray(rows, dtype=np.int64)
-        out = np.empty((len(rows), len(rows)), dtype=self.dtype)
-        for i, row in enumerate(rows):
-            out[i] = self.row_block(row, row+1)[0, rows]
-        return out
+        if rows.ndim != 1:
+            raise ValueError("rows must be one-dimensional")
+        if not len(rows):
+            return np.empty((0, 0), dtype=self.dtype)
+        if rows.min() < 0 or rows.max() >= self.shape[0]:
+            raise IndexError("submatrix rows out of range")
+        unique, inverse = np.unique(rows, return_inverse=True)
+        sel = _as_slice(unique)
+        block = self._kernel(*self._statistics(sel, sel))
+        if len(unique) == len(rows) and np.array_equal(unique, rows):
+            return block
+        return block[np.ix_(inverse, inverse)]
 
     def aslinearoperator(self):
         """Expose the exact operator to SciPy iterative solvers."""
@@ -891,10 +1012,12 @@ class ChromosomeStatisticsGRMOperator:
 
 
 def _open_standalone_grm(group, *, component, chromosome, loco, representation,
-                         materialize, dtype, row_chunk, labeled):
+                         materialize, dtype, row_chunk, labeled, loco_mode="subtract"):
     """Read a root-level chromosome dataset using the shared statistics schema."""
     if representation not in {"auto", "dense", "operator"}:
         raise ValueError("standalone chromosome stores support exact dense/operator representations")
+    if loco_mode not in {"subtract", "exact"}:
+        raise ValueError("loco_mode must be 'subtract' or 'exact'")
     if group.attrs.get("grm_complete") is False:
         raise ValueError("chromosome GRM store is incomplete")
     if labeled and not materialize:
@@ -905,6 +1028,7 @@ def _open_standalone_grm(group, *, component, chromosome, loco, representation,
     if (not pd.Index(names).is_unique or not pd.Index(rows).is_unique or
             not np.array_equal(rows, cols) or group[component].shape != (len(names), len(rows), len(cols))):
         raise ValueError("stored chromosome GRM coordinates are not unique aligned square labels")
+    subtract = ()
     if loco is not None or str(chromosome).lower() == "all":
         if loco is None and "All" in names:
             indices = np.flatnonzero(names == "All")
@@ -917,16 +1041,31 @@ def _open_standalone_grm(group, *, component, chromosome, loco, representation,
             if loco is not None:
                 if str(loco) not in names:
                     raise KeyError(f"chromosome {loco!r} absent from GRM store")
-                keep &= names != str(loco)
-            indices = np.flatnonzero(keep)
+                left_out = int(np.flatnonzero(names == str(loco))[0])
+                all_index = np.flatnonzero(names == "All")
+                all_ready = len(all_index) == 1 and (
+                    f"complete_{component}" not in group or
+                    bool(np.asarray(group[f"complete_{component}"][:], bool)[all_index[0]]))
+                if loco_mode == "subtract" and all_ready:
+                    # All holds the sum over every autosome, so LOCO = All - c for
+                    # an autosome and All itself for any other chromosome.
+                    indices = all_index
+                    subtract = (left_out,) if keep[left_out] else ()
+                else:
+                    keep &= names != str(loco)
+                    indices = np.flatnonzero(keep)
+            else:
+                indices = np.flatnonzero(keep)
     else:
         indices = np.flatnonzero(names == str(chromosome))
         if len(indices) != 1:
             raise KeyError(f"chromosome {chromosome!r} absent from GRM store")
-    if f"complete_{component}" in group and not np.asarray(group[f"complete_{component}"][:], bool)[indices].all():
+    used = np.concatenate([np.asarray(indices, np.int64), np.asarray(subtract, np.int64)])
+    if f"complete_{component}" in group and not np.asarray(group[f"complete_{component}"][:], bool)[used].all():
         raise ValueError("requested chromosome GRMs are incomplete")
     dt = np.dtype(group[component].dtype if dtype is None else dtype)
-    op = ChromosomeStatisticsGRMOperator(group, component, indices, dtype=dt, row_chunk=row_chunk)
+    op = ChromosomeStatisticsGRMOperator(group, component, indices, dtype=dt, row_chunk=row_chunk,
+                                         subtract=subtract)
     if not materialize:
         return op
     values = op.row_block(0, len(rows))
@@ -1098,7 +1237,7 @@ def cache_grm_spectral(store, *, component="additive", chromosome="all", rank=25
 
 def open_grm(store, *, component="additive", chromosome="all", loco=None,
              representation="auto", materialize=True, dtype=None, row_chunk=1024,
-             labeled=False):
+             labeled=False, loco_mode="subtract"):
     """Open genomic relationship matrix.
 
     Parameters
@@ -1150,6 +1289,15 @@ def open_grm(store, *, component="additive", chromosome="all", loco=None,
         sample_j coordinates. Requires materialize=True; default False retains
         the ndarray/operator contract. Labels are never inferred from positions.
 
+    loco_mode : str
+        How a canonical chromosome store builds a ``loco`` kernel. ``'subtract'``
+        (default) computes All minus the left-out chromosome: 2 matrix reads for
+        global methods and 4 for pairwise ones, instead of one or two per
+        remaining autosome. Pair counts subtract exactly; numerators and weighted
+        kernels match the explicit sum to float32 storage rounding (about 1e-7
+        relative). ``'exact'`` sums the remaining autosomes explicitly. Legacy
+        (non-canonical) stores always use the explicit sum.
+
     Returns
     -------
     object
@@ -1162,13 +1310,13 @@ def open_grm(store, *, component="additive", chromosome="all", loco=None,
     if "chromosome" in root and "sample_i" in root and comp in root:
         return _open_standalone_grm(root, component=comp, chromosome=chromosome,
             loco=loco, representation=rep, materialize=materialize,
-            dtype=dtype, row_chunk=row_chunk, labeled=labeled)
+            dtype=dtype, row_chunk=row_chunk, labeled=labeled, loco_mode=loco_mode)
     if "grm/chromosome" in root:
         cg = root["grm/chromosome"]
         if cg.attrs.get("grm_schema") == GRM_SCHEMA_VERSION and rep not in {"spectral", "lowrank", "low_rank"}:
             return _open_standalone_grm(cg, component=comp, chromosome=chromosome,
                 loco=loco, representation=rep, materialize=materialize,
-                dtype=dtype, row_chunk=row_chunk, labeled=labeled)
+                dtype=dtype, row_chunk=row_chunk, labeled=labeled, loco_mode=loco_mode)
     st=_store_obj(store)
     if labeled and not materialize:
         raise ValueError("labeled=True requires materialize=True")

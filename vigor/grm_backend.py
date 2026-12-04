@@ -5,6 +5,8 @@ Only observed calls of component-eligible markers enter pair counts.
 """
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from scipy.linalg.blas import ssyrk, dsyrk
 
@@ -29,63 +31,81 @@ def _thread_context(threads):
     return threadpool_limits(limits=limit, user_api='blas')
 
 
+_MIRROR_TILE = 512
+
+
 def _mirror_lower(matrix):
-    """Fill the upper triangle with O(n) scratch, avoiding n² index arrays.
-    
+    """Fill the upper triangle from the lower one in place, tile by tile.
+
+    Copies 512 x 512 tiles (transposed) instead of n strided rows, so both the
+    read and the write stay cache-friendly for C- or Fortran-ordered matrices.
+    Scratch is one tile's triangular index pair.
+
     Parameters
     ----------
     matrix : numpy.ndarray
-        Square writable matrix whose lower triangle contains the accumulated statistic; its upper triangle is filled in place using linear scratch.
-    
+        Square writable matrix whose lower triangle contains the accumulated statistic; its upper triangle is filled in place.
+
     """
-    for row in range(len(matrix)):
-        matrix[row, row+1:] = matrix[row+1:, row]
+    n = len(matrix)
+    t = _MIRROR_TILE
+    full_r, full_c = np.triu_indices(min(t, n), 1)
+    for i0 in range(0, n, t):
+        i1 = min(i0 + t, n)
+        diag = matrix[i0:i1, i0:i1]
+        r, c = (full_r, full_c) if i1 - i0 == min(t, n) else np.triu_indices(i1 - i0, 1)
+        diag[r, c] = diag[c, r]
+        for j0 in range(i1, n, t):
+            j1 = min(j0 + t, n)
+            matrix[i0:i1, j0:j1] = matrix[j0:j1, i0:i1].T
     return matrix
 
 
-def _add_pairwise_counts(counts, observed):
-    """Add joint observation counts to a lower triangle in place.
+class _PairCounts:
+    """Dense joint-observation counts for pairwise-missingness GRMs.
 
-    Parameters
-    ----------
-    counts : writable square ndarray, float32 or float64
-        Lower-triangular count accumulator, in sample order.
-    observed : bool ndarray, shape (n_samples, n_eligible_variants)
-        Observation mask for component-eligible variants only.
-
-    Returns
-    -------
-    None
-        Updates ``counts`` using b - missing_i - missing_j + shared_missing.
-        Complete blocks need no second matrix product. Missing blocks use sparse
-        row products; no dense n-by-n product or observed-mask SYRK is formed.
-
-    Notes
-    -----
-    Work is O(n² + nnz(M) + sum_j missing_j²), where M is the missing
-    indicator. Scratch is O(nnz(M) + n), in addition to the input mask.
+    N_ij = W - m_i - m_j + (Miss Missᵀ)_ij, where W is the number of admitted
+    markers, m_i the missing calls of animal i and Miss the 0/1 missing
+    indicator. Each block adds one float32 SYRK over only the marker columns
+    that contain a missing call; the W - m_i - m_j correction is applied once in
+    ``finalize``. Every partial sum is an integer at most 2**24, so float32
+    arithmetic is exact (the caller enforces the 2**24 marker limit).
     """
-    from scipy.sparse import csr_matrix
-    n, width = observed.shape
-    if not width:
-        return
-    if observed.all():
-        for col in range(n):
-            counts[col:, col] += width
-        return
-    missing = csr_matrix(~observed, dtype=np.int64)
-    missing.sum_duplicates()
-    per_sample = np.diff(missing.indptr).astype(np.int64, copy=False)
-    transposed = missing.T.tocsc(copy=False)
-    for col in range(n):
-        counts[col:, col] += width - per_sample[col] - per_sample[col:]
-        if per_sample[col]:
-            shared = (missing[col:col+1] @ transposed).tocsr()
-            keep = shared.indices >= col
-            counts[shared.indices[keep], col] += shared.data[keep]
+
+    __slots__ = ('shared', 'missing', 'width')
+
+    def __init__(self, n):
+        self.shared = np.zeros((n, n), dtype=np.float32, order='F')
+        self.missing = np.zeros(n, dtype=np.int64)
+        self.width = 0
+
+    def add(self, invalid):
+        """Accumulate one block's missing-call mask (bool, animals x eligible markers)."""
+        width = invalid.shape[1]
+        if not width:
+            return
+        self.width += width
+        per_marker = invalid.sum(axis=0)
+        cols = np.flatnonzero(per_marker)
+        if not len(cols):
+            return
+        sub = invalid if len(cols) == width else invalid[:, cols]
+        self.missing += sub.sum(axis=1)
+        miss = np.asarray(sub, dtype=np.float32, order='F')
+        self.shared = ssyrk(1., miss, beta=1., c=self.shared, lower=1, overwrite_c=1)
+
+    def finalize(self):
+        """Return the lower-triangular count matrix (in place on the accumulator)."""
+        counts = self.shared
+        w = float(self.width)
+        m = self.missing.astype(np.float64)
+        for col in range(len(m)):
+            counts[col:, col] += (w - m[col] - m[col:]).astype(np.float32)
+        return counts
 
 
-def _coded_components(X, fit, method, components, min_maf, dtype, allele_frequencies=None):
+def _coded_components(X, fit, method, components, min_maf, dtype, allele_frequencies=None,
+                      need_invalid=False):
     """Fit per-marker moments, emitting one component and its mask at a time.
     
     Parameters
@@ -104,53 +124,105 @@ def _coded_components(X, fit, method, components, min_maf, dtype, allele_frequen
         Working arithmetic precision for component blocks and numerator accumulation; float32 selects ssyrk and float64 selects dsyrk. Count arithmetic remains float32.
     
     """
-    valid = np.isfinite(X)
-    fitted = X[fit]
-    observed = valid[fit]
-    count = observed.sum(axis=0)
-    sums = np.where(observed, fitted, 0).sum(axis=0, dtype=np.float64)
+    # Callers reject infinities, so NaN is exactly the missing-call indicator.
+    # Blocks are kept Fortran-ordered (the layout SYRK consumes) where possible.
+    # Allele frequencies are not optional work: 2p is the centring of every method
+    # and 2pq its scaling, and p in {0, 1} must be excluded at any min_maf. The
+    # O(n*b) column sums below are ~1/n of the O(n²*b) SYRK each block feeds, and
+    # the min_maf test itself is one O(b) comparison. What min_maf can cost is a
+    # copy of the kept columns, so blocks that drop nothing are never copied, and
+    # filtered blocks are gathered straight into the coded matrix.
+    n = X.shape[0]
+    all_fit = bool(fit.all())
+    invalid = np.isnan(X)
+    any_missing = bool(invalid.any())
+    if all_fit:  # no animal-subset copies when every animal is fitted
+        count = n - invalid.sum(axis=0) if any_missing else np.full(X.shape[1], n)
+        sums = (np.sum(X, axis=0, dtype=np.float64, where=~invalid) if any_missing
+                else np.sum(X, axis=0, dtype=np.float64))
+    else:
+        fit_valid = ~invalid[fit]
+        count = fit_valid.sum(axis=0)
+        sums = np.sum(X[fit], axis=0, dtype=np.float64, where=fit_valid)
+        del fit_valid
     p = np.divide(sums, 2*count, out=np.full(X.shape[1], np.nan), where=count > 0)
     if allele_frequencies is not None:
         p = np.asarray(allele_frequencies, dtype=np.float64)
         if p.shape != (X.shape[1],) or not np.isfinite(p).all() or np.any((p < 0) | (p > 1)):
             raise ValueError('allele_frequencies must be a finite [0,1] vector matching each block')
-    keep = np.isfinite(p) & (p > 0) & (p < 1) & (np.minimum(p, 1-p) >= min_maf)
-    X = X[:, keep]
-    valid = valid[:, keep]
-    p = p[keep]
+    keep = np.isfinite(p) & (p > 0) & (p < 1)
+    if min_maf > 0:
+        keep &= np.minimum(p, 1-p) >= min_maf
+    kept = int(keep.sum())
+    kidx = None if kept == len(keep) else np.flatnonzero(keep)
+    if kidx is not None:
+        p = p[kidx]
+        invalid = invalid[:, kidx]  # one byte per call, unlike the float block
+        if any_missing:
+            any_missing = bool(invalid.any())
     q = 1-p
+    k = len(p)
+    X_kept = X if kidx is None else None  # materialized only if dominance needs it
+
     for comp in components:
         if comp == 'additive':
-            code = X.copy()
+            # One pass: copy (or gather the kept columns) into SYRK's layout.
+            # Missing calls stay NaN until zeroed below.
+            code = np.empty((n, k), dtype=dtype, order='F')
+            if kidx is None:
+                np.copyto(code, X)
+            else:
+                np.take(X, kidx, axis=1, out=code, mode='clip')
             center = 2*p
-            scale = np.sqrt(2*p*q) if method == 'gcta0' else np.ones(len(p))
+            scale = np.sqrt(2*p*q) if method == 'gcta0' else np.ones(k)
         else:
+            if X_kept is None:
+                X_kept = np.take(X, kidx, axis=1)
             pp = np.asarray(p, dtype=dtype)
             qq = np.asarray(q, dtype=dtype)
-            code = np.where(X == 0, -2*pp**2,
-                            np.where(X == 1, 2*pp*qq,
-                                     np.where(X == 2, -2*qq**2, 0))).astype(dtype, copy=False)
-            center = np.zeros(len(p))
-            scale = 2*p*q if method == 'gcta0' else np.ones(len(p))
-        eligible = np.ones(len(p), bool)
+            # Same per-genotype values as the nested np.where, in three passes.
+            # Missing calls get the hom-ref value here and are zeroed below.
+            code = np.empty((n, k), dtype=dtype, order='F')
+            code[...] = (-2*pp**2)[None, :]
+            np.copyto(code, (2*pp*qq)[None, :], where=(X_kept == 1))
+            np.copyto(code, (-2*qq**2)[None, :], where=(X_kept == 2))
+            center = np.zeros(k)
+            scale = 2*p*q if method == 'gcta0' else np.ones(k)
+        eligible = None
         if method == 'npplink':
-            fitted_code = np.where(valid[fit], code[fit], 0)
-            cnt = valid[fit].sum(axis=0)
+            if any_missing:
+                np.copyto(code, 0, where=invalid)
+            fitted_code = code.copy(order='F') if all_fit else code[fit]
+            fit_invalid = invalid if all_fit else invalid[fit]
+            cnt = fit_invalid.shape[0] - fit_invalid.sum(axis=0)
             center = np.divide(fitted_code.sum(axis=0, dtype=np.float64), cnt,
-                               out=np.zeros(len(p)), where=cnt > 0)
+                               out=np.zeros(k), where=cnt > 0)
             # Reduce in double precision; never expand the block to float64.
             fitted_code -= np.asarray(center, dtype=dtype)
-            fitted_code[~valid[fit]] = 0
+            if any_missing:
+                np.copyto(fitted_code, 0, where=fit_invalid)
+            del fit_invalid
             ss = np.einsum('ij,ij->j', fitted_code, fitted_code, dtype=np.float64)
-            scale = np.sqrt(np.divide(ss, cnt-1, out=np.zeros(len(p)), where=cnt > 1))
+            del fitted_code
+            scale = np.sqrt(np.divide(ss, cnt-1, out=np.zeros(k), where=cnt > 1))
             eligible = (cnt > 1) & (scale > 1e-12)
         code -= np.asarray(center, dtype=dtype)
         code /= np.asarray(np.where(scale > 0, scale, 1), dtype=dtype)
-        mask = valid & eligible[None, :]
-        code[~mask] = 0
-        # Ineligible columns must not be counted as all-missing admitted markers.
-        yield (comp, np.asfortranarray(code[:, eligible]), mask[:, eligible],
-               int(keep.sum()), int(eligible.sum()), p[eligible])
+        if any_missing:
+            np.copyto(code, 0, where=invalid)
+        comp_invalid = invalid
+        if eligible is not None and not eligible.all():
+            # Ineligible columns must not be counted as all-missing admitted markers.
+            code = np.asfortranarray(code[:, eligible])
+            comp_invalid = invalid[:, eligible]
+            n_eligible = int(eligible.sum())
+            p_out = p[eligible]
+        else:
+            code = np.asfortranarray(code)
+            n_eligible = k
+            p_out = p
+        yield (comp, code, comp_invalid if need_invalid else None,
+               kept, n_eligible, p_out)
 
 
 def grm_from_blocks(blocks, n_samples, *, method, components, fit_mask=None,
@@ -211,7 +283,15 @@ def grm_from_blocks(blocks, n_samples, *, method, components, fit_mask=None,
     if return_statistics_only and not pairwise:
         raise ValueError('raw-statistics mode requires a pairwise GRM method')
     nums = {c: np.zeros((n, n), dtype=dtype, order='F') for c in components}
-    counts = {c: np.zeros((n, n), dtype=np.float32, order='F') for c in components} if pairwise else {}
+    if not pairwise:
+        pair_counts = {}
+    elif method == 'gcta0':
+        # gcta0 admits every kept marker for both components, so additive and
+        # dominance share one observation mask and one count matrix.
+        shared = _PairCounts(n)
+        pair_counts = dict.fromkeys(components, shared)
+    else:
+        pair_counts = {c: _PairCounts(n) for c in components}
     scalar_weights = dict.fromkeys(components, 0.)
     used_components = dict.fromkeys(components, 0)
     seen = used = 0
@@ -223,10 +303,19 @@ def grm_from_blocks(blocks, n_samples, *, method, components, fit_mask=None,
             X = np.asarray(block, dtype=dtype)
             if X.ndim != 2 or X.shape[0] != n:
                 raise ValueError('genotype blocks must have shape (n_samples, n_variants)')
-            if np.isinf(X).any() or np.any((X[np.isfinite(X)] < 0) | (X[np.isfinite(X)] > 2)):
-                raise ValueError('dosages must be in [0, 2], with NaN for missing calls')
-            if 'dominance' in components and np.any(np.isfinite(X) & (X != np.rint(X))):
-                raise ValueError('dominance coding requires hardcalls 0/1/2 or NaN, not fractional dosages')
+            if X.size:
+                # nanmin/nanmax reduce without copying; +-inf fall outside [0, 2].
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)  # all-NaN block
+                    lo, hi = np.nanmin(X), np.nanmax(X)
+                if lo < 0 or hi > 2:
+                    raise ValueError('dosages must be in [0, 2], with NaN for missing calls')
+                if 'dominance' in components:
+                    frac = np.rint(X)
+                    np.subtract(X, frac, out=frac)
+                    if np.any(np.abs(frac, out=frac) > 0):  # NaN compares False
+                        raise ValueError('dominance coding requires hardcalls 0/1/2 or NaN, not fractional dosages')
+                    del frac
             block_af = None if af is None else af[seen:seen+X.shape[1]]
             if block_af is not None and len(block_af) != X.shape[1]:
                 raise ValueError('allele_frequencies is shorter than the input variant stream')
@@ -234,14 +323,19 @@ def grm_from_blocks(blocks, n_samples, *, method, components, fit_mask=None,
             if pairwise and seen > 2**24:
                 raise ValueError('pairwise float32 counts support at most 2**24 variants')
             kept = 0
-            for comp, code, mask, kept, eligible, p in _coded_components(
-                    X, fit, method, components, float(min_maf), dtype, block_af):
+            counted = set()
+            for comp, code, invalid, kept, eligible, p in _coded_components(
+                    X, fit, method, components, float(min_maf), dtype, block_af,
+                    need_invalid=pairwise):
                 if not eligible:
                     continue
                 nums[comp] = syrk(1., code, beta=1., c=nums[comp], lower=1, overwrite_c=1)
                 used_components[comp] += eligible
                 if pairwise:
-                    _add_pairwise_counts(counts[comp], mask)
+                    acc = pair_counts[comp]
+                    if id(acc) not in counted:  # shared gcta0 counts: once per block
+                        acc.add(invalid)
+                        counted.add(id(acc))
                 else:
                     hwe = 2*p*(1-p)
                     scalar_weights[comp] += float(np.sum(hwe if comp == 'additive' else hwe*hwe))
@@ -252,10 +346,15 @@ def grm_from_blocks(blocks, n_samples, *, method, components, fit_mask=None,
         raise ValueError('no polymorphic variants remain')
     kernels = {}
     weights = {}
+    counts = {}
+    finished = {}
     for comp in components:
         num = _mirror_lower(nums[comp])
         if pairwise:
-            count = _mirror_lower(counts[comp])
+            acc = pair_counts[comp]
+            if id(acc) not in finished:
+                finished[id(acc)] = _mirror_lower(acc.finalize())
+            count = counts[comp] = finished[id(acc)]
             if return_statistics_only:
                 continue
             weight = np.maximum(count-1, 0) if method == 'npplink' else count
@@ -326,7 +425,7 @@ def packed_grm_from_bed(prefix, *, method, components, sample_ids=None, fit_mask
         is the default; float64 explicitly requests double-precision arithmetic.
     
     """
-    from .packed_bed import _metadata, _resolve_sample_indices, _decode_selected_packed
+    from .packed_bed import _metadata, _resolve_sample_indices
     from .resources import working_memory_bytes
     from .progress import StageProgress
     method, components = validate_grm_method(method, components)
@@ -365,7 +464,7 @@ def packed_grm_from_bed(prefix, *, method, components, sample_ids=None, fit_mask
     if ceiling < 1:
         raise ValueError('variant chunk must be positive or auto')
     bs = min(ceiling, affordable, len(indices))
-    from .io import open_bed_memmap
+    from .io import open_bed_memmap, decode_bed
     mm = open_bed_memmap(prefix, n_samples=n_full, n_variants=len(bim))
     bar = StageProgress(total=(len(indices)+bs-1)//bs, desc=f'Packed BED {method} GRM',
                         enabled=progress, unit='block')
@@ -375,7 +474,10 @@ def packed_grm_from_bed(prefix, *, method, components, sample_ids=None, fit_mask
             gi = indices[start:start+bs]
             # Contiguous genomic runs use a mapped view; sparse selections gather one block.
             P = mm[gi[0]:gi[-1]+1] if gi[-1]-gi[0]+1 == len(gi) else mm[gi]
-            X = _decode_selected_packed(P, n_full, sel, np.float32)
+            # Decode straight into the Fortran layout SYRK consumes (a plain
+            # transpose-copy of the BED rows); later copies keep this order.
+            X = decode_bed(P, n_full, sel, dtype=np.float32,
+                           out=np.empty((n, len(gi)), dtype=np.float32, order='F'))
             if dosage_scale is not None:
                 X *= np.asarray(dosage_scale, np.float32)[:, None]
             yield X

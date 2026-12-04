@@ -781,6 +781,135 @@ def GRMs(genotypes, output_file="grm/grm.zarr", dosage_compensation=True,
         if owned and hasattr(xsrc,"close"):xsrc.close()
 
 
+def _pairwise_layout_vars(method, components):
+    """Per-chromosome variables that duplicate or derive from others for pairwise methods.
+
+    ``weight_<c>`` equals the pair counts (gcta0) or counts - 1 (npplink), which
+    readers rebuild. gcta0 admits the same markers for every component, so a
+    single ``pairwise_observed_counts`` matrix serves all components; npplink
+    keeps one count matrix per component and drops the first-component alias.
+    """
+    if method not in {"npplink", "gcta0"}:
+        return []
+    drop = ["weight_" + c for c in components]
+    if method == "gcta0":
+        drop += ["pairwise_observed_counts_" + c for c in components]
+    else:
+        drop.append("pairwise_observed_counts")
+    return drop
+
+
+class _AutosomalTotals:
+    """In-RAM autosomal sums for the All GRM, accumulated as chromosomes are built.
+
+    Global methods keep sum(weight_c * K_c) in float64 and the scalar weight sum;
+    pairwise methods keep the raw numerator sum in float64 and the pair counts
+    in float32 (exact integers up to 2**24), shared across components for gcta0.
+    This replaces re-reading every chromosome from the staged Zarr store.
+    """
+
+    def __init__(self, n, method, components):
+        self.n = int(n)
+        self.method = method
+        self.components = tuple(components)
+        self.pairwise = method in {"npplink", "gcta0"}
+        self.shared = method == "gcta0"
+        self.sums = None
+        self.counts = None
+        self.weights = dict.fromkeys(self.components, 0.)
+        self.numerator_dtype = None
+        self.n_variants = 0
+        self.coords = None
+
+    @staticmethod
+    def nbytes(n, method, components):
+        """RAM held by the accumulators."""
+        k = len(components)
+        if method not in {"npplink", "gcta0"}:
+            return n*n*8*k
+        return n*n*(8*k + 4*(1 if method == "gcta0" else k))
+
+    def add(self, ds):
+        """Add one autosome's statistics from its (not yet deduplicated) dataset."""
+        n = self.n
+        if ds.sizes["sample_i"] != n:
+            raise ValueError(f"chromosome GRM has {ds.sizes['sample_i']} animals; expected {n}")
+        if self.sums is None:
+            self.sums = {c: np.zeros((n, n), dtype=np.float64) for c in self.components}
+            if self.pairwise:
+                if self.shared:
+                    self.counts = dict.fromkeys(self.components, np.zeros((n, n), dtype=np.float32))
+                else:
+                    self.counts = {c: np.zeros((n, n), dtype=np.float32) for c in self.components}
+                self.numerator_dtype = ds["numerator_"+self.components[0]].dtype
+            self.coords = (ds.sample_i.values, ds.sample_j.values, ds.fid.values, ds.sex.values)
+        self.n_variants += int(ds["n_variants"].values[0])
+        done = set()
+        for c in self.components:
+            if self.pairwise:
+                np.add(self.sums[c], ds["numerator_"+c].values[0], out=self.sums[c])
+                acc = self.counts[c]
+                if id(acc) not in done:
+                    np.add(acc, ds["pairwise_observed_counts_"+c].values[0], out=acc)
+                    done.add(id(acc))
+            else:
+                w = float(ds["weight_"+c].values[0])
+                K = ds[c].values[0]
+                for r0 in range(0, n, 1024):  # banded: no n x n float64 temporary
+                    r1 = min(r0+1024, n)
+                    self.sums[c][r0:r1] += np.multiply(K[r0:r1], w, dtype=np.float64)
+                self.weights[c] += w
+
+    def dataset(self, output_dtype, attrs):
+        """Build the All dataset (layout matching the deduplicated chromosomes); frees the sums."""
+        if self.sums is None:
+            raise ValueError("no autosomal chromosomes; cannot build All GRM")
+        n = self.n
+        dims3 = ("chromosome", "sample_i", "sample_j")
+        variables = {}
+        written_counts = set()
+        for c in self.components:
+            num = self.sums.pop(c)
+            if self.pairwise:
+                cnt = self.counts[c]
+                if np.any(cnt > 2**24):
+                    raise ValueError("pairwise float32 counts support at most 2**24 variants")
+                den = np.maximum(cnt-1, 0) if self.method == "npplink" else cnt
+                kernel = np.full((n, n), np.nan, dtype=output_dtype)
+                np.divide(num, den, out=kernel, where=den > 0)
+                del den
+                variables[c] = (dims3, kernel[None])
+                variables["numerator_"+c] = (dims3, num.astype(self.numerator_dtype)[None])
+                key = "pairwise_observed_counts" if self.shared else "pairwise_observed_counts_"+c
+                if key not in written_counts:
+                    variables[key] = (dims3, cnt[None])
+                    written_counts.add(key)
+            else:
+                w = self.weights[c]
+                if w > 0:
+                    num /= w
+                    kernel = num.astype(output_dtype)
+                else:
+                    kernel = np.zeros((n, n), dtype=output_dtype)
+                variables[c] = (dims3, kernel[None])
+                variables["weight_"+c] = (("chromosome",), np.asarray([w], dtype=np.float64))
+            del num
+        ids_i, ids_j, fid, sex = self.coords
+        agg = xr.Dataset(variables, coords={"chromosome": np.asarray(["All"], dtype="<U16"),
+                                            "sample_i": ids_i, "sample_j": ids_j})
+        agg = agg.assign_coords(fid=("sample_i", fid), sex=("sample_i", sex))
+        agg["n_variants"] = (("chromosome",), np.asarray([self.n_variants], dtype=np.int64))
+        agg["autosome"] = (("chromosome",), np.asarray([False]))
+        agg["dosage_status"] = (("chromosome",), np.asarray(["weighted_autosomal_total"], dtype="<U48"))
+        agg["umap1"] = (("chromosome", "sample_i"), np.full((1, n), np.nan, np.float32))
+        agg["umap2"] = (("chromosome", "sample_i"), np.full((1, n), np.nan, np.float32))
+        agg["hdbscan"] = (("chromosome", "sample_i"), np.full((1, n), -1, np.int32))
+        agg["embedding_status"] = (("chromosome",),
+                                   np.asarray(["not_applicable_autosomal_total"], dtype="<U64"))
+        agg.attrs = dict(attrs)
+        return agg
+
+
 def _GRMs_impl(genotypes, xsrc, out, zarr, *, dosage_compensation, components, method, sample_ids,
                fit_mask, min_maf, block_size, output_dtype, blas_threads, n_autosomes, chunks,
                shard_factor, progress, overwrite, sex_embedding, engine, memory_fraction, maxmem):
@@ -790,9 +919,24 @@ def _GRMs_impl(genotypes, xsrc, out, zarr, *, dosage_compensation, components, m
         from .io import PlinkReader
         with PlinkReader(prefix,dtype=np.float32) as reader:
             chrom_col=reader.bim.chrom.astype(str)
+            n_source=len(reader.fam)
     else:
         prefix=xsrc  # grm() recognises the opened source and reuses it chromosome by chromosome
         chrom_col=pd.Series(_object_strings(xsrc.variant_metadata.chromosome)).astype(str)
+        n_source=len(xsrc.sample_ids)
+    pairwise=method in {'npplink','gcta0'}
+    n_out=n_source if sample_ids is None else len(sample_ids)
+    # The All sums live in RAM for the whole run, so every chromosome build gets
+    # the working-memory budget minus what they hold.
+    from .resources import parse_memory_bytes, total_memory_bytes, DEFAULT_MEMORY_FRACTION
+    wanted=(parse_memory_bytes(maxmem) if maxmem is not None else
+            int(total_memory_bytes()*(DEFAULT_MEMORY_FRACTION if memory_fraction is None else float(memory_fraction))))
+    totals_bytes=_AutosomalTotals.nbytes(n_out,method,components)
+    chrom_maxmem=wanted-totals_bytes
+    if chrom_maxmem<=0:
+        raise MemoryError(f"All GRM accumulators need {totals_bytes} bytes; working-memory budget is {wanted}")
+    totals=_AutosomalTotals(n_out,method,components)
+    redundant=_pairwise_layout_vars(method,components)
     location,source_type=_source_description(genotypes)
     available=chrom_col.unique().tolist()
     autosomes=[c for c in available if _chromosome_class(c,n_autosomes)=='autosome']
@@ -816,8 +960,12 @@ def _GRMs_impl(genotypes, xsrc, out, zarr, *, dosage_compensation, components, m
                 block_size=block_size,output_dtype=output_dtype,
                 blas_threads=blas_threads,dosage_compensation=dosage_compensation,
                 n_autosomes=n_autosomes,engine=engine,progress=progress,
-                memory_fraction=memory_fraction,maxmem=maxmem)
+                memory_fraction=memory_fraction,maxmem=chrom_maxmem)
             n_rows=ds.sizes["sample_i"]
+            if _chromosome_class(chrom,n_autosomes)=="autosome":
+                totals.add(ds)  # before deduplication: reads the per-component counts
+            if redundant:
+                ds=ds.drop_vars([v for v in redundant if v in ds])
             special=_chromosome_class(chrom,n_autosomes) in ("Y","MT")
             if bool(sex_embedding) and special:
                 u1,u2,clusters,emb_status=_sex_chromosome_embedding(
@@ -841,6 +989,11 @@ def _GRMs_impl(genotypes, xsrc, out, zarr, *, dosage_compensation, components, m
                       "aggregation":"sum(raw_numerator_chr) / component_denominator_from_summed_counts" if method in {"npplink","gcta0"} else "sum(K_chr * weight_chr) / sum(weight_chr)",
                       "dosage_rule":"male_X_haploid_01_double_only_if_confident; otherwise skip",
                       "sex_embedding_note":warn}
+            if pairwise:
+                ds.attrs.update(
+                    pairwise_counts_layout="shared" if method=="gcta0" else "per_component",
+                    pairwise_weight="not stored; denominator = "+("counts" if method=="gcta0" else "max(counts - 1, 0)"))
+            attrs=ds.attrs
             if i==0:
                 ds.to_zarr(stage,mode="w",zarr_format=3,consolidated=False,
                            encoding=_encoding(ds,chunks,shard_factor))
@@ -849,49 +1002,13 @@ def _GRMs_impl(genotypes, xsrc, out, zarr, *, dosage_compensation, components, m
                            zarr_format=3,consolidated=False)
             ds.close()
             del ds  # Release eager n² statistics before allocating the next chromosome.
-        all_ds=xr.open_zarr(stage,zarr_format=3,consolidated=False)
-        include=all_ds["autosome"].values.astype(bool)
-        if not include.any():raise ValueError("no autosomal chromosomes; cannot build All GRM")
-        aggregate={}
-        selected=all_ds.isel(chromosome=np.flatnonzero(include))
-        for comp in components:
-            ww=selected["weight_"+comp]
-            if method in {'npplink', 'gcta0'}:
-                numerator=selected['numerator_'+comp].sum(dim='chromosome', skipna=False)
-                counts=selected['pairwise_observed_counts_'+comp].sum(dim='chromosome')
-                denominator=xr.where(counts>1,counts-1,0.) if method=='npplink' else counts
-                new=(numerator/denominator.where(denominator>0)).where(denominator>0)
-                aggregate['numerator_'+comp]=numerator.expand_dims(chromosome=['All'])
-                aggregate['pairwise_observed_counts_'+comp]=counts.expand_dims(chromosome=['All'])
-            else:
-                numerator=(selected[comp].astype(np.float64)*ww).sum(dim='chromosome')
-                denominator=ww.sum(dim='chromosome')
-                new=xr.where(denominator>0,numerator/denominator,0.)
-            aggregate[comp]=new.astype(output_dtype).expand_dims(chromosome=np.asarray(['All'],dtype='<U16'))
-            aggregate['weight_'+comp]=denominator.expand_dims(chromosome=np.asarray(['All'],dtype='<U16'))
-        if method in {'npplink', 'gcta0'}:
-            aggregate['pairwise_observed_counts']=aggregate['pairwise_observed_counts_'+components[0]]
-        agg=xr.Dataset(aggregate)
-        agg["n_variants"]=xr.DataArray([int(selected.n_variants.sum())],dims=("chromosome",),coords={"chromosome":["All"]})
-        agg["autosome"]=xr.DataArray([False],dims=("chromosome",),coords={"chromosome":["All"]})
-        agg["dosage_status"]=xr.DataArray(np.asarray(["weighted_autosomal_total"],dtype="<U48"),
-                                         dims=("chromosome",),coords={"chromosome":["All"]})
-        agg=agg.assign_coords(sample_i=all_ds.sample_i.values,sample_j=all_ds.sample_j.values,
-                              fid=("sample_i",all_ds.fid.values),sex=("sample_i",all_ds.sex.values))
-        agg=agg.assign_coords(chromosome=np.asarray(["All"],dtype="<U16"))
-        # Aggregating via Dask changes its chunk boundaries.  Explicitly align
-        # to Zarr shard-aligned blocks to prevent overlapping parallel writes.
-        ds_chunk=min(int(chunks)*int(shard_factor),len(all_ds.sample_i))
-        agg=agg.chunk({"chromosome":1,"sample_i":ds_chunk,"sample_j":ds_chunk})
-        n_rows=all_ds.sizes["sample_i"]
-        agg["umap1"]=(("chromosome","sample_i"),np.full((1,n_rows),np.nan,np.float32))
-        agg["umap2"]=(("chromosome","sample_i"),np.full((1,n_rows),np.nan,np.float32))
-        agg["hdbscan"]=(("chromosome","sample_i"),np.full((1,n_rows),-1,np.int32))
-        agg["embedding_status"]=(("chromosome",),
-                                  np.asarray(["not_applicable_autosomal_total"],dtype="<U64"))
-        agg.attrs = dict(all_ds.attrs)
-        agg.to_zarr(stage,mode="a",append_dim="chromosome",zarr_format=3,consolidated=False,align_chunks=True)
-        all_ds.close()
+        # All comes from the in-RAM autosomal sums (numpy, no Dask graph and no
+        # re-read of the staged chromosomes), in the same deduplicated layout.
+        agg=totals.dataset(output_dtype,attrs)
+        del totals
+        agg.to_zarr(stage,mode="a",append_dim="chromosome",zarr_format=3,consolidated=False)
+        agg.close()
+        del agg
         zarr.open_group(str(stage),mode="a").attrs["grm_complete"] = True
         zarr.consolidate_metadata(str(stage))
         reopened=xr.open_zarr(stage,zarr_format=3,consolidated=True)

@@ -14,8 +14,12 @@ SUPPORTED_GRM_METHODS = ("vitezica", "van", "gcta0", "npplink")
 # VigorStore envelope remains explicitly versioned as a legacy layout.
 # Required coordinates: chromosome, sample_i, sample_j. Components have those
 # three dimensions; global methods have scalar chromosome weights. Pairwise
-# methods additionally retain numerator_<component> and
-# pairwise_observed_counts_<component>, with three-dimensional weights.
+# methods additionally retain numerator_<component> and pair counts: one
+# shared pairwise_observed_counts matrix for gcta0 (components share their
+# observation mask) or pairwise_observed_counts_<component> for npplink. Their
+# weights (counts, or counts - 1 for npplink) are derived, not stored; stores
+# written before this layout (3-D weight_<component>, per-component counts plus
+# an alias) remain readable.
 GRM_SCHEMA_VERSION = "vigor.chromosome_grm.v1"
 
 
@@ -42,6 +46,8 @@ def validate_grm_method(method, components=("additive", "dominance")):
     key = str(method).lower()
     if key not in SUPPORTED_GRM_METHODS:
         raise ValueError(f"unknown GRM method {method!r}; choose from {SUPPORTED_GRM_METHODS}")
+    if isinstance(components, str):  # ('additive') is a plain string, not a 1-tuple
+        components = (components,)
     comps = tuple(str(c).lower() for c in components)
     if not comps or len(set(comps)) != len(comps) or set(comps) - {"additive", "dominance"}:
         raise ValueError("components must be a nonempty unique sequence of additive/dominance")

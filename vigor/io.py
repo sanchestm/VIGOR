@@ -344,8 +344,15 @@ class PlinkReader:
         TIME O(B+F); SPACE O(B+F) for metadata bytes B/F, plus virtual BED mapping.
         """
         self.prefix = prefix
-        self.fam = read_fam(prefix)
-        self.bim = read_bim(prefix)
+        # Reuse the parse cached by packed_bed._metadata (keyed on FAM/BIM size and
+        # mtime): per-chromosome callers such as GRMs open a reader for every
+        # chromosome and would otherwise re-parse the whole BIM each time. The
+        # cached frames are copied (rename/drop return new frames), so readers
+        # can never mutate the cache.
+        from .packed_bed import _metadata
+        fam, bim = _metadata(_strip_plink_suffix(prefix))
+        self.fam = fam.rename(columns={"gender": "sex", "trait": "pheno"})
+        self.bim = bim.drop(columns=["i"])
         self.n_samples = len(self.fam)
         self.n_variants = len(self.bim)
         self.dtype = dtype
