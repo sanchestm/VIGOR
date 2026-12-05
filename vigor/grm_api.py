@@ -681,7 +681,14 @@ def _encoding(ds, chunks=256, shard_factor=2):
             Scientific matrix, metadata or xarray Dataset, preserving source sample and component coordinate alignment.
     """
     sizes=ds.sizes;n=sizes.get("sample_i",1)
-    c=min(int(chunks),n);sh=min(int(shard_factor)*c,n)
+    if int(chunks)<1 or int(shard_factor)<1:
+        raise ValueError("chunks and shard_factor must be positive")
+    c=min(int(chunks),n)
+    # Zarr v3 requires a shard to hold a whole number of chunks; clipping the shard
+    # to n broke that whenever n is not a multiple of c (e.g. n=22690, c=20000).
+    # Use the fewest chunks that cover n, capped at shard_factor. A shard may
+    # extend past the array edge; Zarr stores the partial edge normally.
+    sh=c*min(int(shard_factor),-(-n//c))
     enc={}
     for k,var in ds.data_vars.items():
         if len(var.dims)==3 and var.dims==("chromosome","sample_i","sample_j"):
